@@ -13,6 +13,7 @@ const TAILSCALED_SOCKET_ENVIRONMENT_VARIABLE: &str = "HOST_PROXY_TAILSCALED_SOCK
 const HTTPS_ADDRESSES_ENVIRONMENT_VARIABLE: &str = "HOST_PROXY_HTTPS_ADDRESSES";
 const HTTP_ADDRESSES_ENVIRONMENT_VARIABLE: &str = "HOST_PROXY_HTTP_ADDRESSES";
 const TAILNET_IDENTITY_TAG: &str = "tailnet-identity";
+const UPGRADES_TAG: &str = "upgrades";
 const CLIENT_NETWORKS_TAG_PREFIX: &str = "networks=";
 const ALLOWED_PATHS_TAG_PREFIX: &str = "paths=";
 const IDENTITY_HEADER_TAG_PREFIX: &str = "identity-header=";
@@ -74,7 +75,7 @@ fn add_route_entry(proxy: HostProxy, route_entry: &str) -> Result<HostProxy, Hos
         return Err(HostProxyError::new(format!(
             "invalid route entry {route_entry:?} in {ROUTES_ENVIRONMENT_VARIABLE}, \
              expected hostname=address, hostname=address!private, \
-             hostname=address!bearer-sha256=/path/to/digests, hostname=address!tailnet-identity, \
+             hostname=address!bearer-sha256=/path/to/digests, hostname=address!tailnet-identity, hostname=address!upgrades, \
              hostname=address!networks=192.0.2.0/24+198.51.100.0/24, \
              hostname=address!paths=/write+/push, hostname=address!identity-header=X-Scope-OrgID, \
              or hostname=>redirecthost"
@@ -90,6 +91,7 @@ fn add_route_entry(proxy: HostProxy, route_entry: &str) -> Result<HostProxy, Hos
         let mut access = Access::Public;
         let mut token_digest_file_path = None;
         let mut identifies_tailnet_users = false;
+        let mut forwards_upgrades = false;
         let mut allowed_client_networks = None;
         let mut allowed_paths = None;
         let mut identity_header = None;
@@ -100,6 +102,8 @@ fn add_route_entry(proxy: HostProxy, route_entry: &str) -> Result<HostProxy, Hos
                 token_digest_file_path = Some(path.trim().to_string());
             } else if tag == TAILNET_IDENTITY_TAG {
                 identifies_tailnet_users = true;
+            } else if tag == UPGRADES_TAG {
+                forwards_upgrades = true;
             } else if let Some(networks) = tag.strip_prefix(CLIENT_NETWORKS_TAG_PREFIX) {
                 allowed_client_networks = Some(parse_client_networks(networks)?);
             } else if let Some(paths) = tag.strip_prefix(ALLOWED_PATHS_TAG_PREFIX) {
@@ -113,7 +117,7 @@ fn add_route_entry(proxy: HostProxy, route_entry: &str) -> Result<HostProxy, Hos
                     other => {
                         return Err(HostProxyError::new(format!(
                             "unknown route tag {other:?}, expected 'private', 'public', \
-                             'tailnet-identity', 'networks=...', 'paths=...', 'identity-header=...', \
+                             'tailnet-identity', 'upgrades', 'networks=...', 'paths=...', 'identity-header=...', \
                              or 'bearer-sha256=/path/to/digests'"
                         )));
                     }
@@ -132,9 +136,14 @@ fn add_route_entry(proxy: HostProxy, route_entry: &str) -> Result<HostProxy, Hos
         } else {
             routed
         };
+        let upgrading = if forwards_upgrades {
+            identified.forward_upgrades(hostname.trim())
+        } else {
+            identified
+        };
         let restricted_to_networks = match allowed_client_networks {
-            Some(networks) => identified.allow_clients_from(hostname.trim(), networks),
-            None => identified,
+            Some(networks) => upgrading.allow_clients_from(hostname.trim(), networks),
+            None => upgrading,
         };
         let restricted_to_paths = match allowed_paths {
             Some(paths) => restricted_to_networks.allow_paths(hostname.trim(), paths),

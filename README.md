@@ -45,6 +45,15 @@ requests, whether or not it identifies anyone, so an upstream can trust them.
 A host with no identifying route never contacts tailscaled. Pair it with a
 private route so only tailnet clients reach the upstream at all.
 
+Any proxied route can also **forward every protocol upgrade**. Pingora forwards
+only WebSocket upgrades by default and strips the `Upgrade` and `Connection`
+headers from any other, so a Tailscale control server such as Headscale, whose
+clients upgrade to `tailscale-control-protocol`, answers those requests with a
+500. With it, upgrade requests reach the upstream with every hop-by-hop header
+as the client sent it, and after the upstream switches protocols the connection
+carries raw bytes both ways. Set it only for an upstream that expects those
+headers.
+
 Any proxied route can also **accept only listed networks**: clients outside
 them get a 403 before authentication or proxying, and are logged. It suits a
 public route that only a known service should call, such as a provider's
@@ -80,6 +89,8 @@ The `host-proxy` binary reads these environment variables:
   - `hostname=host:port!bearer-sha256=/path/to/digests` — authenticated proxy.
   - `hostname=host:port!tailnet-identity` — proxy that identifies tailnet
     users.
+  - `hostname=host:port!upgrades` — proxy that forwards every protocol
+    upgrade, not only WebSocket.
   - `hostname=host:port!networks=192.0.2.0/24+2001:db8::/32` — proxy that
     accepts only clients inside the `+`-separated networks.
   - `hostname=host:port!paths=/loki/api/v1/push+/api/v1/push` — proxy that
@@ -162,11 +173,15 @@ Each route sets exactly one of `upstreamAddress` or `redirectTo`.
 `systemctl reload host-proxy` performs a full zero-downtime replacement using
 Pingora's graceful upgrade: a new process starts, takes over the listening
 sockets from the old one, and the old process finishes its in-flight requests
-before exiting. No connection is dropped, and the new process picks up
+before exiting. No request is dropped, and the new process picks up
 everything: a new binary, changed routes, renewed certificates, and rotated
 bearer token digests. The NixOS module marks the unit `reloadIfChanged`, so
 `nixos-rebuild switch` upgrades the running proxy the same way, and ACME's
 `reloadServices` picks up renewed certificates through it.
+
+A connection that outlives the old process, such as an upgraded Tailscale
+control connection, is closed once Pingora's five-minute grace period ends,
+and its client reconnects to the new process.
 
 Before it touches the running process, a reload starts the new one with
 `--test`, which loads the routes, certificates, and digest files exactly as a

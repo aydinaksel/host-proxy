@@ -24,6 +24,7 @@ use pingora::tls::ssl::{
     select_next_proto, AlpnError, NameType, SslContext, SslMethod, SslRef, SslVersion,
 };
 use pingora::tls::x509::X509;
+use pingora::upstreams::peer::H1UpgradePolicy;
 use pingora::Error;
 use pingora_limits::rate::Rate;
 use pingora_prometheus::prometheus::{self, IntCounter, IntCounterVec};
@@ -525,6 +526,7 @@ enum Route {
         access: Access,
         bearer_token_digest_file_path: Option<String>,
         identifies_tailnet_users: bool,
+        forwards_upgrades: bool,
         allowed_client_networks: Option<Vec<ClientNetwork>>,
         allowed_paths: Option<Vec<String>>,
         identity_header: Option<HeaderName>,
@@ -540,6 +542,7 @@ enum LoadedRoute {
         access: Access,
         bearer_token_digests: Option<BearerTokenDigests>,
         identifies_tailnet_users: bool,
+        forwards_upgrades: bool,
         allowed_client_networks: Option<Vec<ClientNetwork>>,
         allowed_paths: Option<Vec<String>>,
         identity_header: Option<HeaderName>,
@@ -557,6 +560,7 @@ impl Route {
                 access,
                 bearer_token_digest_file_path,
                 identifies_tailnet_users,
+                forwards_upgrades,
                 allowed_client_networks,
                 allowed_paths,
                 identity_header,
@@ -588,10 +592,11 @@ impl Route {
                     route.access = access_label,
                     route.authenticated = bearer_token_digest_file_path.is_some(),
                     route.tailnet_identity = identifies_tailnet_users,
+                    route.forwards_upgrades = forwards_upgrades,
                     route.client_networks = client_networks_label,
                     route.allowed_paths = allowed_paths_label,
                     route.identity_header = identity_header_label,
-                    "routing {{server.address}} to {{upstream.address}} ({{route.access}}, authenticated={{route.authenticated}}, tailnet_identity={{route.tailnet_identity}}, client_networks={{route.client_networks}}, allowed_paths={{route.allowed_paths}}, identity_header={{route.identity_header}})",
+                    "routing {{server.address}} to {{upstream.address}} ({{route.access}}, authenticated={{route.authenticated}}, tailnet_identity={{route.tailnet_identity}}, forwards_upgrades={{route.forwards_upgrades}}, client_networks={{route.client_networks}}, allowed_paths={{route.allowed_paths}}, identity_header={{route.identity_header}})",
                 );
             }
             Route::Redirect { target_host } => {
@@ -613,6 +618,7 @@ impl Route {
                 access,
                 bearer_token_digest_file_path,
                 identifies_tailnet_users,
+                forwards_upgrades,
                 allowed_client_networks,
                 allowed_paths,
                 identity_header,
@@ -628,6 +634,7 @@ impl Route {
                     access,
                     bearer_token_digests,
                     identifies_tailnet_users,
+                    forwards_upgrades,
                     allowed_client_networks,
                     allowed_paths,
                     identity_header,
@@ -644,6 +651,7 @@ pub struct HostProxy {
     rate_limit_per_second: Option<u32>,
     metrics_address: Option<String>,
     tailnet_identity_hostnames: HashSet<String>,
+    upgrade_forwarding_hostnames: HashSet<String>,
     client_networks_by_hostname: HashMap<String, Vec<ClientNetwork>>,
     allowed_paths_by_hostname: HashMap<String, Vec<String>>,
     identity_headers_by_hostname: HashMap<String, HeaderName>,
@@ -661,6 +669,7 @@ impl HostProxy {
             rate_limit_per_second: None,
             metrics_address: None,
             tailnet_identity_hostnames: HashSet::new(),
+            upgrade_forwarding_hostnames: HashSet::new(),
             client_networks_by_hostname: HashMap::new(),
             allowed_paths_by_hostname: HashMap::new(),
             identity_headers_by_hostname: HashMap::new(),
@@ -701,6 +710,7 @@ impl HostProxy {
                 access,
                 bearer_token_digest_file_path: None,
                 identifies_tailnet_users: false,
+                forwards_upgrades: false,
                 allowed_client_networks: None,
                 allowed_paths: None,
                 identity_header: None,
@@ -731,6 +741,7 @@ impl HostProxy {
                 access,
                 bearer_token_digest_file_path: Some(token_digest_file_path.into()),
                 identifies_tailnet_users: false,
+                forwards_upgrades: false,
                 allowed_client_networks: None,
                 allowed_paths: None,
                 identity_header: None,
@@ -757,6 +768,13 @@ impl HostProxy {
     #[must_use]
     pub fn identify_tailnet_users(mut self, hostname: impl Into<String>) -> Self {
         self.tailnet_identity_hostnames
+            .insert(hostname.into().to_ascii_lowercase());
+        self
+    }
+
+    #[must_use]
+    pub fn forward_upgrades(mut self, hostname: impl Into<String>) -> Self {
+        self.upgrade_forwarding_hostnames
             .insert(hostname.into().to_ascii_lowercase());
         self
     }
@@ -835,6 +853,7 @@ impl HostProxy {
         self.apply_tailnet_identity();
         self.apply_client_networks()?;
         self.apply_allowed_paths()?;
+        self.apply_upgrade_forwarding()?;
         self.apply_identity_headers()?;
 
         let mut loaded_routes_by_hostname = HashMap::new();
@@ -993,6 +1012,21 @@ impl HostProxy {
         Ok(())
     }
 
+    fn apply_upgrade_forwarding(&mut self) -> Result<(), HostProxyError> {
+        for hostname in self.upgrade_forwarding_hostnames.drain() {
+            let Some(Route::Proxy {
+                forwards_upgrades, ..
+            }) = self.routes_by_hostname.get_mut(&hostname)
+            else {
+                return Err(HostProxyError::new(format!(
+                    "upgrade forwarding is set for {hostname}, which is not a proxied route"
+                )));
+            };
+            *forwards_upgrades = true;
+        }
+        Ok(())
+    }
+
     fn apply_identity_headers(&mut self) -> Result<(), HostProxyError> {
         for (hostname, header) in self.identity_headers_by_hostname.drain() {
             let Some(Route::Proxy {
@@ -1060,6 +1094,7 @@ struct HostRouter {
 pub struct RequestContext {
     routed_hostname: Option<String>,
     upstream_address: Option<String>,
+    forwards_upgrades: bool,
     tailnet_identity: Option<TailnetIdentity>,
     identity_header: Option<HeaderName>,
     token_identity: Option<TokenIdentity>,
@@ -1268,53 +1303,41 @@ impl ProxyHttp for HostRouter {
 
         context.routed_hostname = Some(hostname.clone());
 
-        let (
+        let LoadedRoute::Proxy {
             upstream_address,
             access,
             bearer_token_digests,
             identifies_tailnet_users,
+            forwards_upgrades,
             allowed_client_networks,
             allowed_paths,
             identity_header,
-        ) = match route {
-            LoadedRoute::Redirect { target_host } => {
+        } = route
+        else {
+            if let LoadedRoute::Redirect { target_host } = route {
                 let redirect_location =
                     format!("https://{target_host}{}", requested_path_and_query(session));
                 write_permanent_redirect(session, redirect_location).await?;
-                return Ok(true);
             }
-            LoadedRoute::Proxy {
-                upstream_address,
-                access,
-                bearer_token_digests,
-                identifies_tailnet_users,
-                allowed_client_networks,
-                allowed_paths,
-                identity_header,
-            } => (
-                upstream_address,
-                *access,
-                bearer_token_digests.as_ref(),
-                *identifies_tailnet_users,
-                allowed_client_networks.as_deref(),
-                allowed_paths.as_deref(),
-                identity_header.as_ref(),
-            ),
+            return Ok(true);
         };
 
-        let is_admitted =
-            admits_client(
-                &hostname,
-                access,
-                allowed_client_networks,
-                client_ip_address(session),
-            ) && admits_path(&hostname, allowed_paths, session.req_header().uri.path());
+        let is_admitted = admits_client(
+            &hostname,
+            *access,
+            allowed_client_networks.as_deref(),
+            client_ip_address(session),
+        ) && admits_path(
+            &hostname,
+            allowed_paths.as_deref(),
+            session.req_header().uri.path(),
+        );
         if !is_admitted {
             session.respond_error(403).await?;
             return Ok(true);
         }
 
-        if let Some(accepted_digests) = bearer_token_digests {
+        if let Some(accepted_digests) = bearer_token_digests.as_ref() {
             let authenticated_token = presented_bearer_token(session)
                 .and_then(|token| accepted_digests.authenticate(token));
 
@@ -1331,15 +1354,16 @@ impl ProxyHttp for HostRouter {
             };
             context.token_identity = authenticated_token.identity;
         }
-        context.identity_header = identity_header.cloned();
+        context.identity_header.clone_from(identity_header);
 
-        if identifies_tailnet_users {
+        if *identifies_tailnet_users {
             if let Some(client) = client_socket_address(session) {
                 context.tailnet_identity = self.tailnet_whois.identify(client).await;
             }
         }
 
         context.upstream_address = Some(upstream_address.clone());
+        context.forwards_upgrades = *forwards_upgrades;
         Ok(false)
     }
 
@@ -1360,6 +1384,9 @@ impl ProxyHttp for HostRouter {
         peer.options.read_timeout = Some(UPSTREAM_READ_TIMEOUT);
         peer.options.write_timeout = Some(UPSTREAM_WRITE_TIMEOUT);
         peer.options.idle_timeout = Some(UPSTREAM_IDLE_TIMEOUT);
+        if context.forwards_upgrades {
+            peer.options.http_upstream_request_policy.h1_upgrade = H1UpgradePolicy::Preserve;
+        }
         Ok(Box::new(peer))
     }
 
@@ -1897,6 +1924,28 @@ mod tests {
         assert!(relative.apply_allowed_paths().is_err());
         assert!(redirecting.apply_allowed_paths().is_err());
         assert!(empty.apply_allowed_paths().is_err());
+    }
+
+    #[test]
+    fn upgrade_forwarding_applies_only_to_a_proxied_route() {
+        let mut proxied = HostProxy::new()
+            .route("vpn.example.org", "127.0.0.1:8080", Access::Public)
+            .forward_upgrades("VPN.example.org");
+        let mut redirecting = HostProxy::new()
+            .redirect("www.example.org", "example.org")
+            .forward_upgrades("www.example.org");
+
+        proxied
+            .apply_upgrade_forwarding()
+            .expect("a proxied route forwards upgrades");
+        assert!(matches!(
+            proxied.routes_by_hostname.get("vpn.example.org"),
+            Some(Route::Proxy {
+                forwards_upgrades: true,
+                ..
+            })
+        ));
+        assert!(redirecting.apply_upgrade_forwarding().is_err());
     }
 
     #[test]

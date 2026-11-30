@@ -33,13 +33,14 @@ let
           identityHeaderTag =
             if route.identityHeader != null then "!identity-header=${route.identityHeader}" else "";
           tailnetIdentityTag = if route.identifyTailnetUsers then "!tailnet-identity" else "";
+          upgradesTag = if route.forwardUpgrades then "!upgrades" else "";
           clientNetworksTag =
             if route.allowedClientNetworks != null then
               "!networks=${lib.concatStringsSep "+" route.allowedClientNetworks}"
             else
               "";
         in
-        "${hostname}=${route.upstreamAddress}${accessTag}${bearerTag}${tailnetIdentityTag}${clientNetworksTag}${allowedPathsTag}${identityHeaderTag}"
+        "${hostname}=${route.upstreamAddress}${accessTag}${bearerTag}${tailnetIdentityTag}${upgradesTag}${clientNetworksTag}${allowedPathsTag}${identityHeaderTag}"
     ) hostProxyConfiguration.routes
   );
   tokenDigest = lib.types.strMatching "[0-9a-fA-F]{64}";
@@ -126,6 +127,19 @@ in
                 the upstream can trust them. Off by default, so a host that never
                 sets it never contacts tailscaled. Pair it with access = "private"
                 so only tailnet clients reach the route at all.
+              '';
+            };
+            forwardUpgrades = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = ''
+                Forward any HTTP/1.1 protocol upgrade to the upstream with its
+                Upgrade and Connection headers intact, not only WebSocket. Pingora
+                otherwise strips every other upgrade, which breaks a Tailscale
+                control server such as Headscale, whose clients upgrade to
+                tailscale-control-protocol. Upgrade requests then reach the
+                upstream with every hop-by-hop header as the client sent it, so
+                set it only for an upstream that expects them.
               '';
             };
             allowedClientNetworks = lib.mkOption {
@@ -322,6 +336,13 @@ in
         message = ''
           services.hostProxy.routes."${hostname}" sets identifyTailnetUsers on a
           redirect, which has no upstream to tell. Remove one of them.
+        '';
+      }) hostProxyConfiguration.routes
+      ++ lib.mapAttrsToList (hostname: route: {
+        assertion = !route.forwardUpgrades || route.redirectTo == null;
+        message = ''
+          services.hostProxy.routes."${hostname}" sets forwardUpgrades on a
+          redirect, which has no upstream to upgrade to. Remove one of them.
         '';
       }) hostProxyConfiguration.routes;
 
