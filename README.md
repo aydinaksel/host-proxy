@@ -53,6 +53,11 @@ clients upgrade to `tailscale-control-protocol`, answers those requests with a
 as the client sent it, and after the upstream switches protocols the connection
 carries raw bytes both ways. Set it only for an upstream that expects those
 headers.
+Pingora closes an upgraded connection once its client has sent nothing for 60
+seconds, so a protocol that idles longer than that reconnects. Tailscale's
+control connection sends often enough to stay open; its DERP relay connections
+do not, which is why a tailnet behind host-proxy should relay through
+Tailscale's DERP servers rather than Headscale's embedded one.
 
 Any proxied route can also **accept only listed networks**: clients outside
 them get a 403 before authentication or proxying, and are logged. It suits a
