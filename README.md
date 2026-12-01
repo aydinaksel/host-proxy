@@ -96,6 +96,8 @@ The `host-proxy` binary reads these environment variables:
     users.
   - `hostname=host:port!upgrades` — proxy that forwards every protocol
     upgrade, not only WebSocket.
+  - `hostname=host:port!failures-only` — proxy that logs only its failed
+    requests.
   - `hostname=host:port!networks=192.0.2.0/24+2001:db8::/32` — proxy that
     accepts only clients inside the `+`-separated networks.
   - `hostname=host:port!paths=/loki/api/v1/push+/api/v1/push` — proxy that
@@ -172,6 +174,34 @@ services.hostProxy = {
 ```
 
 Each route sets exactly one of `upstreamAddress` or `redirectTo`.
+
+## Logs
+
+Logging goes through
+[service-telemetry](https://github.com/aydinaksel/service-telemetry). Under
+systemd every event is one JSON line on standard error with its name under
+`event` and its fields at the top level, and on a terminal it is colored text.
+host-proxy never ships its own logs: the journal and the host's log shipper do,
+so a slow or unreachable log store cannot reach the proxy.
+
+Every request is exactly one `proxy.request.completed` line, written when the
+request ends, carrying `http.request.method`, `server.address` (the requested
+hostname, also for unrouted requests), `url.path`,
+`http.response.status_code`, `http.response.body.size`,
+`duration_milliseconds`, `client.address`, `error.message`, and
+`proxy.outcome`, which says how it ended: `proxied`, `redirected`,
+`rate_limited`, `host_missing`, `unrouted`, `private_route_forbidden`,
+`client_network_forbidden`, `path_forbidden` or `unauthenticated`. A client
+that gave up before any response is logged as 499.
+
+A route can **log only failures**: its 4xx and 5xx responses, 499s, and
+requests that got no response. Successes still count in
+`host_proxy_http_requests_total`. It suits an ingest endpoint whose successful
+pushes would otherwise be most of the log.
+
+Failed TLS and HTTP/2 handshakes, which internet scanners cause by the
+thousand, are left out by default. `RUST_LOG` replaces the default filter, so
+`RUST_LOG=info` brings them back.
 
 ## Reloads and Zero-Downtime Upgrades
 

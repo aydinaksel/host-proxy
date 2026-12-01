@@ -1,6 +1,6 @@
 [package]
 name = "host-proxy"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2021"
 description = "A Pingora reverse proxy that routes by hostname, with per-SNI certificates, private and bearer-token routes, and zero-downtime reloads"
 license = "MIT"
@@ -80,7 +80,7 @@ pingora = { version = "0.9", features = ["openssl", "proxy"] }
 pingora-limits = "0.9"
 pingora-prometheus = "0.9"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+service-telemetry = { git = "https://github.com/aydinaksel/service-telemetry", tag = "v0.2.0" }
 async-trait = "0.1"
 http = "1"
 openssl = "0.10.81"

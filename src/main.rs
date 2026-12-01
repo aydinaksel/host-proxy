@@ -14,6 +14,9 @@ const HTTPS_ADDRESSES_ENVIRONMENT_VARIABLE: &str = "HOST_PROXY_HTTPS_ADDRESSES";
 const HTTP_ADDRESSES_ENVIRONMENT_VARIABLE: &str = "HOST_PROXY_HTTP_ADDRESSES";
 const TAILNET_IDENTITY_TAG: &str = "tailnet-identity";
 const UPGRADES_TAG: &str = "upgrades";
+const FAILURES_ONLY_TAG: &str = "failures-only";
+const DEFAULT_LOG_FILTER: &str =
+    "info,pingora_core::services::listening=off,pingora_core::apps=off";
 const CLIENT_NETWORKS_TAG_PREFIX: &str = "networks=";
 const ALLOWED_PATHS_TAG_PREFIX: &str = "paths=";
 const IDENTITY_HEADER_TAG_PREFIX: &str = "identity-header=";
@@ -75,7 +78,7 @@ fn add_route_entry(proxy: HostProxy, route_entry: &str) -> Result<HostProxy, Hos
         return Err(HostProxyError::new(format!(
             "invalid route entry {route_entry:?} in {ROUTES_ENVIRONMENT_VARIABLE}, \
              expected hostname=address, hostname=address!private, \
-             hostname=address!bearer-sha256=/path/to/digests, hostname=address!tailnet-identity, hostname=address!upgrades, \
+             hostname=address!bearer-sha256=/path/to/digests, hostname=address!tailnet-identity, hostname=address!upgrades, hostname=address!failures-only, \
              hostname=address!networks=192.0.2.0/24+198.51.100.0/24, \
              hostname=address!paths=/write+/push, hostname=address!identity-header=X-Scope-OrgID, \
              or hostname=>redirecthost"
@@ -92,6 +95,7 @@ fn add_route_entry(proxy: HostProxy, route_entry: &str) -> Result<HostProxy, Hos
         let mut token_digest_file_path = None;
         let mut identifies_tailnet_users = false;
         let mut forwards_upgrades = false;
+        let mut logs_only_failures = false;
         let mut allowed_client_networks = None;
         let mut allowed_paths = None;
         let mut identity_header = None;
@@ -104,6 +108,8 @@ fn add_route_entry(proxy: HostProxy, route_entry: &str) -> Result<HostProxy, Hos
                 identifies_tailnet_users = true;
             } else if tag == UPGRADES_TAG {
                 forwards_upgrades = true;
+            } else if tag == FAILURES_ONLY_TAG {
+                logs_only_failures = true;
             } else if let Some(networks) = tag.strip_prefix(CLIENT_NETWORKS_TAG_PREFIX) {
                 allowed_client_networks = Some(parse_client_networks(networks)?);
             } else if let Some(paths) = tag.strip_prefix(ALLOWED_PATHS_TAG_PREFIX) {
@@ -117,7 +123,7 @@ fn add_route_entry(proxy: HostProxy, route_entry: &str) -> Result<HostProxy, Hos
                     other => {
                         return Err(HostProxyError::new(format!(
                             "unknown route tag {other:?}, expected 'private', 'public', \
-                             'tailnet-identity', 'upgrades', 'networks=...', 'paths=...', 'identity-header=...', \
+                             'tailnet-identity', 'upgrades', 'failures-only', 'networks=...', 'paths=...', 'identity-header=...', \
                              or 'bearer-sha256=/path/to/digests'"
                         )));
                     }
@@ -141,9 +147,14 @@ fn add_route_entry(proxy: HostProxy, route_entry: &str) -> Result<HostProxy, Hos
         } else {
             identified
         };
+        let quietened = if logs_only_failures {
+            upgrading.log_only_failures(hostname.trim())
+        } else {
+            upgrading
+        };
         let restricted_to_networks = match allowed_client_networks {
-            Some(networks) => upgrading.allow_clients_from(hostname.trim(), networks),
-            None => upgrading,
+            Some(networks) => quietened.allow_clients_from(hostname.trim(), networks),
+            None => quietened,
         };
         let restricted_to_paths = match allowed_paths {
             Some(paths) => restricted_to_networks.allow_paths(hostname.trim(), paths),
@@ -158,7 +169,13 @@ fn add_route_entry(proxy: HostProxy, route_entry: &str) -> Result<HostProxy, Hos
 }
 
 fn main() -> ExitCode {
-    tracing_subscriber::fmt::init();
+    let _logging = match service_telemetry::logging::init(DEFAULT_LOG_FILTER) {
+        Ok(logging) => logging,
+        Err(error) => {
+            eprintln!("setting up logging failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     match configure_and_run() {
         Ok(never) => match never {},

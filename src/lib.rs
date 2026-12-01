@@ -3,7 +3,7 @@ use std::convert::Infallible;
 use std::fs;
 use std::net::IpAddr;
 use std::sync::{Arc, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use http::uri::PathAndQuery;
@@ -26,6 +26,7 @@ use pingora::tls::ssl::{
 use pingora::tls::x509::X509;
 use pingora::upstreams::peer::H1UpgradePolicy;
 use pingora::Error;
+use pingora::ErrorSource;
 use pingora_limits::rate::Rate;
 use pingora_prometheus::prometheus::{self, IntCounter, IntCounterVec};
 use tracing::{event, Level};
@@ -348,6 +349,39 @@ fn constant_time_equals(left: &[u8], right: &[u8]) -> bool {
 }
 
 const UNROUTED_HOSTNAME_LABEL: &str = "unrouted";
+const UNKNOWN_OUTCOME_LABEL: &str = "unknown";
+const CLIENT_CLOSED_REQUEST_STATUS: u16 = 499;
+const NO_RESPONSE_STATUS: u16 = 0;
+const FIRST_FAILURE_STATUS: u16 = 400;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    Proxied,
+    Redirected,
+    RateLimited,
+    HostMissing,
+    Unrouted,
+    PrivateRouteForbidden,
+    ClientNetworkForbidden,
+    PathForbidden,
+    Unauthenticated,
+}
+
+impl Outcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Outcome::Proxied => "proxied",
+            Outcome::Redirected => "redirected",
+            Outcome::RateLimited => "rate_limited",
+            Outcome::HostMissing => "host_missing",
+            Outcome::Unrouted => "unrouted",
+            Outcome::PrivateRouteForbidden => "private_route_forbidden",
+            Outcome::ClientNetworkForbidden => "client_network_forbidden",
+            Outcome::PathForbidden => "path_forbidden",
+            Outcome::Unauthenticated => "unauthenticated",
+        }
+    }
+}
 
 struct RequestMetrics {
     requests_total: IntCounterVec,
@@ -527,6 +561,7 @@ enum Route {
         bearer_token_digest_file_path: Option<String>,
         identifies_tailnet_users: bool,
         forwards_upgrades: bool,
+        logs_only_failures: bool,
         allowed_client_networks: Option<Vec<ClientNetwork>>,
         allowed_paths: Option<Vec<String>>,
         identity_header: Option<HeaderName>,
@@ -543,6 +578,7 @@ enum LoadedRoute {
         bearer_token_digests: Option<BearerTokenDigests>,
         identifies_tailnet_users: bool,
         forwards_upgrades: bool,
+        logs_only_failures: bool,
         allowed_client_networks: Option<Vec<ClientNetwork>>,
         allowed_paths: Option<Vec<String>>,
         identity_header: Option<HeaderName>,
@@ -561,6 +597,7 @@ impl Route {
                 bearer_token_digest_file_path,
                 identifies_tailnet_users,
                 forwards_upgrades,
+                logs_only_failures,
                 allowed_client_networks,
                 allowed_paths,
                 identity_header,
@@ -593,10 +630,11 @@ impl Route {
                     route.authenticated = bearer_token_digest_file_path.is_some(),
                     route.tailnet_identity = identifies_tailnet_users,
                     route.forwards_upgrades = forwards_upgrades,
+                    route.logs_only_failures = logs_only_failures,
                     route.client_networks = client_networks_label,
                     route.allowed_paths = allowed_paths_label,
                     route.identity_header = identity_header_label,
-                    "routing {{server.address}} to {{upstream.address}} ({{route.access}}, authenticated={{route.authenticated}}, tailnet_identity={{route.tailnet_identity}}, forwards_upgrades={{route.forwards_upgrades}}, client_networks={{route.client_networks}}, allowed_paths={{route.allowed_paths}}, identity_header={{route.identity_header}})",
+                    "routing {{server.address}} to {{upstream.address}} ({{route.access}}, authenticated={{route.authenticated}}, tailnet_identity={{route.tailnet_identity}}, forwards_upgrades={{route.forwards_upgrades}}, logs_only_failures={{route.logs_only_failures}}, client_networks={{route.client_networks}}, allowed_paths={{route.allowed_paths}}, identity_header={{route.identity_header}})",
                 );
             }
             Route::Redirect { target_host } => {
@@ -619,6 +657,7 @@ impl Route {
                 bearer_token_digest_file_path,
                 identifies_tailnet_users,
                 forwards_upgrades,
+                logs_only_failures,
                 allowed_client_networks,
                 allowed_paths,
                 identity_header,
@@ -635,6 +674,7 @@ impl Route {
                     bearer_token_digests,
                     identifies_tailnet_users,
                     forwards_upgrades,
+                    logs_only_failures,
                     allowed_client_networks,
                     allowed_paths,
                     identity_header,
@@ -652,6 +692,7 @@ pub struct HostProxy {
     metrics_address: Option<String>,
     tailnet_identity_hostnames: HashSet<String>,
     upgrade_forwarding_hostnames: HashSet<String>,
+    failure_logging_hostnames: HashSet<String>,
     client_networks_by_hostname: HashMap<String, Vec<ClientNetwork>>,
     allowed_paths_by_hostname: HashMap<String, Vec<String>>,
     identity_headers_by_hostname: HashMap<String, HeaderName>,
@@ -670,6 +711,7 @@ impl HostProxy {
             metrics_address: None,
             tailnet_identity_hostnames: HashSet::new(),
             upgrade_forwarding_hostnames: HashSet::new(),
+            failure_logging_hostnames: HashSet::new(),
             client_networks_by_hostname: HashMap::new(),
             allowed_paths_by_hostname: HashMap::new(),
             identity_headers_by_hostname: HashMap::new(),
@@ -711,6 +753,7 @@ impl HostProxy {
                 bearer_token_digest_file_path: None,
                 identifies_tailnet_users: false,
                 forwards_upgrades: false,
+                logs_only_failures: false,
                 allowed_client_networks: None,
                 allowed_paths: None,
                 identity_header: None,
@@ -742,6 +785,7 @@ impl HostProxy {
                 bearer_token_digest_file_path: Some(token_digest_file_path.into()),
                 identifies_tailnet_users: false,
                 forwards_upgrades: false,
+                logs_only_failures: false,
                 allowed_client_networks: None,
                 allowed_paths: None,
                 identity_header: None,
@@ -768,6 +812,13 @@ impl HostProxy {
     #[must_use]
     pub fn identify_tailnet_users(mut self, hostname: impl Into<String>) -> Self {
         self.tailnet_identity_hostnames
+            .insert(hostname.into().to_ascii_lowercase());
+        self
+    }
+
+    #[must_use]
+    pub fn log_only_failures(mut self, hostname: impl Into<String>) -> Self {
+        self.failure_logging_hostnames
             .insert(hostname.into().to_ascii_lowercase());
         self
     }
@@ -854,6 +905,7 @@ impl HostProxy {
         self.apply_client_networks()?;
         self.apply_allowed_paths()?;
         self.apply_upgrade_forwarding()?;
+        self.apply_failure_logging()?;
         self.apply_identity_headers()?;
 
         let mut loaded_routes_by_hostname = HashMap::new();
@@ -1027,6 +1079,21 @@ impl HostProxy {
         Ok(())
     }
 
+    fn apply_failure_logging(&mut self) -> Result<(), HostProxyError> {
+        for hostname in self.failure_logging_hostnames.drain() {
+            let Some(Route::Proxy {
+                logs_only_failures, ..
+            }) = self.routes_by_hostname.get_mut(&hostname)
+            else {
+                return Err(HostProxyError::new(format!(
+                    "failure-only logging is set for {hostname}, which is not a proxied route"
+                )));
+            };
+            *logs_only_failures = true;
+        }
+        Ok(())
+    }
+
     fn apply_identity_headers(&mut self) -> Result<(), HostProxyError> {
         for (hostname, header) in self.identity_headers_by_hostname.drain() {
             let Some(Route::Proxy {
@@ -1093,8 +1160,12 @@ struct HostRouter {
 #[derive(Default)]
 pub struct RequestContext {
     routed_hostname: Option<String>,
+    requested_hostname: Option<String>,
     upstream_address: Option<String>,
     forwards_upgrades: bool,
+    logs_only_failures: bool,
+    outcome: Option<Outcome>,
+    started_at: Option<Instant>,
     tailnet_identity: Option<TailnetIdentity>,
     identity_header: Option<HeaderName>,
     token_identity: Option<TokenIdentity>,
@@ -1148,55 +1219,39 @@ fn client_socket_address(session: &Session) -> Option<std::net::SocketAddr> {
     session.client_addr().and_then(SocketAddr::as_inet).copied()
 }
 
-fn admits_client(
-    hostname: &str,
+fn client_refusal(
     access: Access,
     allowed_client_networks: Option<&[ClientNetwork]>,
     client_address: Option<IpAddr>,
-) -> bool {
-    let client_address_label = client_address
-        .map(|address| address.to_string())
-        .unwrap_or_default();
+) -> Option<Outcome> {
     if access == Access::Private && !client_address.is_some_and(is_private_client) {
-        event!(
-            name: "proxy.route.forbidden",
-            Level::WARN,
-            server.address = hostname,
-            client.address = client_address_label,
-            "denied public access to private route {{server.address}} from {{client.address}}",
-        );
-        return false;
+        return Some(Outcome::PrivateRouteForbidden);
     }
     let outside_allowed_networks = allowed_client_networks.is_some_and(|networks| {
         !client_address
             .is_some_and(|address| networks.iter().any(|network| network.contains(address)))
     });
-    if outside_allowed_networks {
-        event!(
-            name: "proxy.route.client_network_forbidden",
-            Level::WARN,
-            server.address = hostname,
-            client.address = client_address_label,
-            "denied {{client.address}} outside the allowed networks of {{server.address}}",
-        );
-        return false;
-    }
-    true
+    outside_allowed_networks.then_some(Outcome::ClientNetworkForbidden)
 }
 
-fn admits_path(hostname: &str, allowed_paths: Option<&[String]>, requested_path: &str) -> bool {
-    let is_allowed =
-        allowed_paths.is_none_or(|paths| paths.iter().any(|path| path == requested_path));
-    if !is_allowed {
-        event!(
-            name: "proxy.route.path_forbidden",
-            Level::WARN,
-            server.address = hostname,
-            url.path = requested_path,
-            "denied {{server.address}}{{url.path}}, which is not an allowed path",
-        );
+fn admits_path(allowed_paths: Option<&[String]>, requested_path: &str) -> bool {
+    allowed_paths.is_none_or(|paths| paths.iter().any(|path| path == requested_path))
+}
+
+fn response_status_code(session: &Session, error: Option<&Error>) -> u16 {
+    if let Some(response_header) = session.response_written() {
+        return response_header.status.as_u16();
     }
-    is_allowed
+    let client_gave_up = error.is_some_and(|error| *error.esource() == ErrorSource::Downstream);
+    if client_gave_up {
+        CLIENT_CLOSED_REQUEST_STATUS
+    } else {
+        NO_RESPONSE_STATUS
+    }
+}
+
+fn is_failure(status_code: u16) -> bool {
+    status_code >= FIRST_FAILURE_STATUS || status_code == NO_RESPONSE_STATUS
 }
 
 fn client_ip_address(session: &Session) -> Option<IpAddr> {
@@ -1268,35 +1323,27 @@ impl ProxyHttp for HostRouter {
     }
 
     async fn request_filter(&self, session: &mut Session, context: &mut Self::CTX) -> Result<bool> {
+        context.started_at = Some(Instant::now());
         if let (Some(rate_limit), Some(client_address)) =
             (&self.rate_limit, client_ip_address(session))
         {
             if rate_limit.exceeded_by(client_address) {
                 self.request_metrics.rate_limited_total.inc();
-                event!(
-                    name: "proxy.request.rate_limited",
-                    Level::WARN,
-                    client.address = client_address.to_string(),
-                    "rate limited {{client.address}}, responding 429",
-                );
+                context.outcome = Some(Outcome::RateLimited);
                 write_too_many_requests(session).await?;
                 return Ok(true);
             }
         }
 
         let Some(hostname) = requested_hostname(session) else {
+            context.outcome = Some(Outcome::HostMissing);
             session.respond_error(400).await?;
             return Ok(true);
         };
+        context.requested_hostname = Some(hostname.clone());
 
         let Some(route) = self.routes_by_hostname.get(&hostname) else {
-            event!(
-                name: "proxy.route.unmatched",
-                Level::WARN,
-                server.address = hostname,
-                url.path = session.req_header().uri.path(),
-                "no route for {{server.address}}{{url.path}}, responding 404",
-            );
+            context.outcome = Some(Outcome::Unrouted);
             session.respond_error(404).await?;
             return Ok(true);
         };
@@ -1309,12 +1356,14 @@ impl ProxyHttp for HostRouter {
             bearer_token_digests,
             identifies_tailnet_users,
             forwards_upgrades,
+            logs_only_failures,
             allowed_client_networks,
             allowed_paths,
             identity_header,
         } = route
         else {
             if let LoadedRoute::Redirect { target_host } = route {
+                context.outcome = Some(Outcome::Redirected);
                 let redirect_location =
                     format!("https://{target_host}{}", requested_path_and_query(session));
                 write_permanent_redirect(session, redirect_location).await?;
@@ -1322,17 +1371,18 @@ impl ProxyHttp for HostRouter {
             return Ok(true);
         };
 
-        let is_admitted = admits_client(
-            &hostname,
+        context.logs_only_failures = *logs_only_failures;
+        let refusal = client_refusal(
             *access,
             allowed_client_networks.as_deref(),
             client_ip_address(session),
-        ) && admits_path(
-            &hostname,
-            allowed_paths.as_deref(),
-            session.req_header().uri.path(),
-        );
-        if !is_admitted {
+        )
+        .or_else(|| {
+            (!admits_path(allowed_paths.as_deref(), session.req_header().uri.path()))
+                .then_some(Outcome::PathForbidden)
+        });
+        if let Some(refusal) = refusal {
+            context.outcome = Some(refusal);
             session.respond_error(403).await?;
             return Ok(true);
         }
@@ -1342,13 +1392,7 @@ impl ProxyHttp for HostRouter {
                 .and_then(|token| accepted_digests.authenticate(token));
 
             let Some(authenticated_token) = authenticated_token else {
-                event!(
-                    name: "proxy.route.unauthenticated",
-                    Level::WARN,
-                    server.address = hostname,
-                    url.path = session.req_header().uri.path(),
-                    "rejected unauthenticated request for {{server.address}}{{url.path}}",
-                );
+                context.outcome = Some(Outcome::Unauthenticated);
                 write_unauthorized(session).await?;
                 return Ok(true);
             };
@@ -1364,6 +1408,7 @@ impl ProxyHttp for HostRouter {
 
         context.upstream_address = Some(upstream_address.clone());
         context.forwards_upgrades = *forwards_upgrades;
+        context.outcome = Some(Outcome::Proxied);
         Ok(false)
     }
 
@@ -1428,31 +1473,42 @@ impl ProxyHttp for HostRouter {
     where
         Self::CTX: Send + Sync,
     {
-        let status_code = session
-            .response_written()
-            .map_or(0, |response_header| response_header.status.as_u16());
-        let hostname = context
+        let status_code = response_status_code(session, error);
+        let metrics_hostname = context
             .routed_hostname
             .as_deref()
             .unwrap_or(UNROUTED_HOSTNAME_LABEL);
 
         self.request_metrics
             .requests_total
-            .with_label_values(&[hostname, &status_code.to_string()])
+            .with_label_values(&[metrics_hostname, &status_code.to_string()])
             .inc();
 
+        if context.logs_only_failures && !is_failure(status_code) {
+            return;
+        }
+        let duration_milliseconds = context.started_at.map_or(0, |started_at| {
+            u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+        });
+        let outcome = context
+            .outcome
+            .map_or(UNKNOWN_OUTCOME_LABEL, Outcome::as_str);
+        let error_message = error.map(ToString::to_string).unwrap_or_default();
         event!(
             name: "proxy.request.completed",
             Level::INFO,
             http.request.method = session.req_header().method.as_str(),
-            server.address = hostname,
+            server.address = context.requested_hostname.as_deref().unwrap_or_default(),
             url.path = session.req_header().uri.path(),
             http.response.status_code = status_code,
+            http.response.body.size = session.body_bytes_sent(),
+            duration_milliseconds,
             client.address = client_ip_address(session)
                 .map(|address| address.to_string())
                 .unwrap_or_default(),
-            error.message = error.map(ToString::to_string).unwrap_or_default(),
-            "{{http.request.method}} {{server.address}}{{url.path}} responded {{http.response.status_code}}",
+            proxy.outcome = outcome,
+            error.message = error_message,
+            "{{http.request.method}} {{server.address}}{{url.path}} answered {{http.response.status_code}} in {{duration_milliseconds}} ms ({{proxy.outcome}})",
         );
     }
 }
@@ -1493,7 +1549,7 @@ mod tests {
     use std::sync::{Arc, RwLock};
 
     use super::{
-        admits_client, admits_path, constant_time_equals, is_private_client, parse_accepted_token,
+        admits_path, client_refusal, constant_time_equals, is_private_client, parse_accepted_token,
         parse_hexadecimal_digest, sha256, AcceptedToken, Access, BearerTokenDigests, ClientNetwork,
         HeaderName, HostProxy, Route, TokenIdentity,
     };
@@ -1513,64 +1569,41 @@ mod tests {
     fn a_route_with_networks_admits_only_clients_inside_them() {
         let networks = anthropic_networks();
 
-        assert!(admits_client(
-            "mcp.example.org",
+        assert!(client_refusal(
             Access::Public,
             Some(&networks),
             Some(parsed("160.79.105.20"))
-        ));
-        assert!(!admits_client(
-            "mcp.example.org",
-            Access::Public,
-            Some(&networks),
-            Some(parsed("203.0.113.7"))
-        ));
-        assert!(!admits_client(
-            "mcp.example.org",
-            Access::Public,
-            Some(&networks),
-            None
-        ));
+        )
+        .is_none());
+        assert!(
+            client_refusal(Access::Public, Some(&networks), Some(parsed("203.0.113.7"))).is_some()
+        );
+        assert!(client_refusal(Access::Public, Some(&networks), None).is_some());
     }
 
     #[test]
     fn a_route_without_networks_keeps_its_access_rule() {
-        assert!(admits_client(
-            "app.example.org",
-            Access::Public,
-            None,
-            Some(parsed("203.0.113.7"))
-        ));
-        assert!(!admits_client(
-            "admin.example.org",
-            Access::Private,
-            None,
-            Some(parsed("203.0.113.7"))
-        ));
-        assert!(admits_client(
-            "admin.example.org",
-            Access::Private,
-            None,
-            Some(parsed("100.64.0.17"))
-        ));
+        assert!(client_refusal(Access::Public, None, Some(parsed("203.0.113.7"))).is_none());
+        assert!(client_refusal(Access::Private, None, Some(parsed("203.0.113.7"))).is_some());
+        assert!(client_refusal(Access::Private, None, Some(parsed("100.64.0.17"))).is_none());
     }
 
     #[test]
     fn private_access_and_networks_must_both_pass() {
         let tailnet_only: Vec<ClientNetwork> = vec!["100.64.0.17/32".parse().unwrap()];
 
-        assert!(admits_client(
-            "admin.example.org",
+        assert!(client_refusal(
             Access::Private,
             Some(&tailnet_only),
             Some(parsed("100.64.0.17"))
-        ));
-        assert!(!admits_client(
-            "admin.example.org",
+        )
+        .is_none());
+        assert!(client_refusal(
             Access::Private,
             Some(&tailnet_only),
             Some(parsed("100.64.0.22"))
-        ));
+        )
+        .is_some());
     }
 
     #[test]
@@ -1876,37 +1909,16 @@ mod tests {
     fn a_route_with_allowed_paths_admits_only_those_exact_paths() {
         let allowed = vec!["/loki/api/v1/push".to_string(), "/api/v1/push".to_string()];
 
-        assert!(admits_path(
-            "logs.example.org",
-            Some(&allowed),
-            "/loki/api/v1/push"
-        ));
-        assert!(admits_path(
-            "logs.example.org",
-            Some(&allowed),
-            "/api/v1/push"
-        ));
+        assert!(admits_path(Some(&allowed), "/loki/api/v1/push"));
+        assert!(admits_path(Some(&allowed), "/api/v1/push"));
+        assert!(!admits_path(Some(&allowed), "/loki/api/v1/query"));
+        assert!(!admits_path(Some(&allowed), "/loki/api/v1/push/"));
         assert!(!admits_path(
-            "logs.example.org",
-            Some(&allowed),
-            "/loki/api/v1/query"
-        ));
-        assert!(!admits_path(
-            "logs.example.org",
-            Some(&allowed),
-            "/loki/api/v1/push/"
-        ));
-        assert!(!admits_path(
-            "logs.example.org",
             Some(&allowed),
             "/loki/api/v1/push/../query_range"
         ));
-        assert!(!admits_path(
-            "logs.example.org",
-            Some(&allowed),
-            "/loki/api/v1/%70ush"
-        ));
-        assert!(admits_path("logs.example.org", None, "/anything"));
+        assert!(!admits_path(Some(&allowed), "/loki/api/v1/%70ush"));
+        assert!(admits_path(None, "/anything"));
     }
 
     #[test]

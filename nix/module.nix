@@ -34,13 +34,14 @@ let
             if route.identityHeader != null then "!identity-header=${route.identityHeader}" else "";
           tailnetIdentityTag = if route.identifyTailnetUsers then "!tailnet-identity" else "";
           upgradesTag = if route.forwardUpgrades then "!upgrades" else "";
+          failuresOnlyTag = if route.logOnlyFailures then "!failures-only" else "";
           clientNetworksTag =
             if route.allowedClientNetworks != null then
               "!networks=${lib.concatStringsSep "+" route.allowedClientNetworks}"
             else
               "";
         in
-        "${hostname}=${route.upstreamAddress}${accessTag}${bearerTag}${tailnetIdentityTag}${upgradesTag}${clientNetworksTag}${allowedPathsTag}${identityHeaderTag}"
+        "${hostname}=${route.upstreamAddress}${accessTag}${bearerTag}${tailnetIdentityTag}${upgradesTag}${failuresOnlyTag}${clientNetworksTag}${allowedPathsTag}${identityHeaderTag}"
     ) hostProxyConfiguration.routes
   );
   tokenDigest = lib.types.strMatching "[0-9a-fA-F]{64}";
@@ -140,6 +141,17 @@ in
                 tailscale-control-protocol. Upgrade requests then reach the
                 upstream with every hop-by-hop header as the client sent it, so
                 set it only for an upstream that expects them.
+              '';
+            };
+            logOnlyFailures = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = ''
+                Log only this route's failed requests: 4xx and 5xx responses, 499
+                for clients that gave up, and requests that got no response.
+                Successful requests still count in host_proxy_http_requests_total.
+                Suits a busy machine-to-machine route, such as a log or metric
+                ingest endpoint, whose successes would otherwise fill the logs.
               '';
             };
             allowedClientNetworks = lib.mkOption {
@@ -336,6 +348,13 @@ in
         message = ''
           services.hostProxy.routes."${hostname}" sets identifyTailnetUsers on a
           redirect, which has no upstream to tell. Remove one of them.
+        '';
+      }) hostProxyConfiguration.routes
+      ++ lib.mapAttrsToList (hostname: route: {
+        assertion = !route.logOnlyFailures || route.redirectTo == null;
+        message = ''
+          services.hostProxy.routes."${hostname}" sets logOnlyFailures on a
+          redirect, which never proxies a request. Remove one of them.
         '';
       }) hostProxyConfiguration.routes
       ++ lib.mapAttrsToList (hostname: route: {

@@ -32,6 +32,7 @@
 
         rustToolchain = pkgs.rust-bin.stable."1.95.0".default;
         craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
+        cargoPackage = craneLib.crateNameFromCargoToml { cargoToml = ./Cargo.toml; };
 
         commonArgs = {
           src = pkgs.lib.fileset.toSource {
@@ -61,15 +62,14 @@
           commonArgs
           // {
             pname = "host-proxy-deps";
-            version = "0.9.0";
+            inherit (cargoPackage) version;
           }
         );
 
         hostProxyBuild = craneLib.buildPackage (
           commonArgs
           // {
-            pname = "host-proxy";
-            version = "0.9.0";
+            inherit (cargoPackage) pname version;
             inherit cargoArtifacts;
           }
         );
