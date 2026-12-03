@@ -15,6 +15,8 @@ const HTTP_ADDRESSES_ENVIRONMENT_VARIABLE: &str = "HOST_PROXY_HTTP_ADDRESSES";
 const TAILNET_IDENTITY_TAG: &str = "tailnet-identity";
 const UPGRADES_TAG: &str = "upgrades";
 const FAILURES_ONLY_TAG: &str = "failures-only";
+const STRICT_TRANSPORT_SECURITY_TAG_PREFIX: &str = "hsts=";
+const NO_STRICT_TRANSPORT_SECURITY_TAG: &str = "no-hsts";
 const DEFAULT_LOG_FILTER: &str =
     "info,pingora_core::services::listening=off,pingora_core::apps=off";
 const CLIENT_NETWORKS_TAG_PREFIX: &str = "networks=";
@@ -78,7 +80,7 @@ fn add_route_entry(proxy: HostProxy, route_entry: &str) -> Result<HostProxy, Hos
         return Err(HostProxyError::new(format!(
             "invalid route entry {route_entry:?} in {ROUTES_ENVIRONMENT_VARIABLE}, \
              expected hostname=address, hostname=address!private, \
-             hostname=address!bearer-sha256=/path/to/digests, hostname=address!tailnet-identity, hostname=address!upgrades, hostname=address!failures-only, \
+             hostname=address!bearer-sha256=/path/to/digests, hostname=address!tailnet-identity, hostname=address!upgrades, hostname=address!failures-only, hostname=address!no-hsts, \
              hostname=address!networks=192.0.2.0/24+198.51.100.0/24, \
              hostname=address!paths=/write+/push, hostname=address!identity-header=X-Scope-OrgID, \
              or hostname=>redirecthost"
@@ -96,6 +98,7 @@ fn add_route_entry(proxy: HostProxy, route_entry: &str) -> Result<HostProxy, Hos
         let mut identifies_tailnet_users = false;
         let mut forwards_upgrades = false;
         let mut logs_only_failures = false;
+        let mut strict_transport_security = None;
         let mut allowed_client_networks = None;
         let mut allowed_paths = None;
         let mut identity_header = None;
@@ -110,6 +113,10 @@ fn add_route_entry(proxy: HostProxy, route_entry: &str) -> Result<HostProxy, Hos
                 forwards_upgrades = true;
             } else if tag == FAILURES_ONLY_TAG {
                 logs_only_failures = true;
+            } else if tag == NO_STRICT_TRANSPORT_SECURITY_TAG {
+                strict_transport_security = Some(None);
+            } else if let Some(value) = tag.strip_prefix(STRICT_TRANSPORT_SECURITY_TAG_PREFIX) {
+                strict_transport_security = Some(Some(value.trim().to_string()));
             } else if let Some(networks) = tag.strip_prefix(CLIENT_NETWORKS_TAG_PREFIX) {
                 allowed_client_networks = Some(parse_client_networks(networks)?);
             } else if let Some(paths) = tag.strip_prefix(ALLOWED_PATHS_TAG_PREFIX) {
@@ -123,7 +130,7 @@ fn add_route_entry(proxy: HostProxy, route_entry: &str) -> Result<HostProxy, Hos
                     other => {
                         return Err(HostProxyError::new(format!(
                             "unknown route tag {other:?}, expected 'private', 'public', \
-                             'tailnet-identity', 'upgrades', 'failures-only', 'networks=...', 'paths=...', 'identity-header=...', \
+                             'tailnet-identity', 'upgrades', 'failures-only', 'hsts=...', 'no-hsts', 'networks=...', 'paths=...', 'identity-header=...', \
                              or 'bearer-sha256=/path/to/digests'"
                         )));
                     }
@@ -152,9 +159,13 @@ fn add_route_entry(proxy: HostProxy, route_entry: &str) -> Result<HostProxy, Hos
         } else {
             upgrading
         };
-        let restricted_to_networks = match allowed_client_networks {
-            Some(networks) => quietened.allow_clients_from(hostname.trim(), networks),
+        let secured = match strict_transport_security {
+            Some(value) => quietened.strict_transport_security(hostname.trim(), value),
             None => quietened,
+        };
+        let restricted_to_networks = match allowed_client_networks {
+            Some(networks) => secured.allow_clients_from(hostname.trim(), networks),
+            None => secured,
         };
         let restricted_to_paths = match allowed_paths {
             Some(paths) => restricted_to_networks.allow_paths(hostname.trim(), paths),

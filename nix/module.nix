@@ -35,16 +35,24 @@ let
           tailnetIdentityTag = if route.identifyTailnetUsers then "!tailnet-identity" else "";
           upgradesTag = if route.forwardUpgrades then "!upgrades" else "";
           failuresOnlyTag = if route.logOnlyFailures then "!failures-only" else "";
+          strictTransportSecurityTag =
+            if route.strictTransportSecurity == null then
+              "!no-hsts"
+            else if route.strictTransportSecurity == defaultStrictTransportSecurity then
+              ""
+            else
+              "!hsts=${route.strictTransportSecurity}";
           clientNetworksTag =
             if route.allowedClientNetworks != null then
               "!networks=${lib.concatStringsSep "+" route.allowedClientNetworks}"
             else
               "";
         in
-        "${hostname}=${route.upstreamAddress}${accessTag}${bearerTag}${tailnetIdentityTag}${upgradesTag}${failuresOnlyTag}${clientNetworksTag}${allowedPathsTag}${identityHeaderTag}"
+        "${hostname}=${route.upstreamAddress}${accessTag}${bearerTag}${tailnetIdentityTag}${upgradesTag}${failuresOnlyTag}${strictTransportSecurityTag}${clientNetworksTag}${allowedPathsTag}${identityHeaderTag}"
     ) hostProxyConfiguration.routes
   );
   tokenDigest = lib.types.strMatching "[0-9a-fA-F]{64}";
+  defaultStrictTransportSecurity = "max-age=31536000";
   tokenIdentityPattern = "[A-Za-z0-9._-]{1,150}";
   identifiesTailnetUsers = lib.any (route: route.identifyTailnetUsers) (
     lib.attrValues hostProxyConfiguration.routes
@@ -141,6 +149,19 @@ in
                 tailscale-control-protocol. Upgrade requests then reach the
                 upstream with every hop-by-hop header as the client sent it, so
                 set it only for an upstream that expects them.
+              '';
+            };
+            strictTransportSecurity = lib.mkOption {
+              type = lib.types.nullOr (lib.types.strMatching "[^,!]+");
+              default = defaultStrictTransportSecurity;
+              example = "max-age=63072000; includeSubDomains; preload";
+              description = ''
+                The Strict-Transport-Security header added to every response of
+                this route, which tells browsers to use only HTTPS for the
+                hostname. A response that already carries the header keeps the
+                upstream's own. Null sends none. Add includeSubDomains or preload
+                only once every subdomain serves HTTPS, since browsers enforce
+                the header for its whole max-age.
               '';
             };
             logOnlyFailures = lib.mkOption {
@@ -348,6 +369,13 @@ in
         message = ''
           services.hostProxy.routes."${hostname}" sets identifyTailnetUsers on a
           redirect, which has no upstream to tell. Remove one of them.
+        '';
+      }) hostProxyConfiguration.routes
+      ++ lib.mapAttrsToList (hostname: route: {
+        assertion = route.strictTransportSecurity == defaultStrictTransportSecurity || route.redirectTo == null;
+        message = ''
+          services.hostProxy.routes."${hostname}" sets strictTransportSecurity on
+          a redirect, which never proxies a response. Remove one of them.
         '';
       }) hostProxyConfiguration.routes
       ++ lib.mapAttrsToList (hostname: route: {

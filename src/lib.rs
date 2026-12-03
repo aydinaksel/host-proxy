@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use http::uri::PathAndQuery;
 pub use http::HeaderName;
+use http::HeaderValue;
 use openssl::sha::sha256;
 use pingora::http::ResponseHeader;
 use pingora::listeners::tls::TlsSettings;
@@ -350,6 +351,8 @@ fn constant_time_equals(left: &[u8], right: &[u8]) -> bool {
 
 const UNROUTED_HOSTNAME_LABEL: &str = "unrouted";
 const UNKNOWN_OUTCOME_LABEL: &str = "unknown";
+const STRICT_TRANSPORT_SECURITY_HEADER: &str = "strict-transport-security";
+pub const DEFAULT_STRICT_TRANSPORT_SECURITY: &str = "max-age=31536000";
 const CLIENT_CLOSED_REQUEST_STATUS: u16 = 499;
 const NO_RESPONSE_STATUS: u16 = 0;
 const FIRST_FAILURE_STATUS: u16 = 400;
@@ -562,6 +565,7 @@ enum Route {
         identifies_tailnet_users: bool,
         forwards_upgrades: bool,
         logs_only_failures: bool,
+        strict_transport_security: Option<String>,
         allowed_client_networks: Option<Vec<ClientNetwork>>,
         allowed_paths: Option<Vec<String>>,
         identity_header: Option<HeaderName>,
@@ -579,6 +583,7 @@ enum LoadedRoute {
         identifies_tailnet_users: bool,
         forwards_upgrades: bool,
         logs_only_failures: bool,
+        strict_transport_security: Option<HeaderValue>,
         allowed_client_networks: Option<Vec<ClientNetwork>>,
         allowed_paths: Option<Vec<String>>,
         identity_header: Option<HeaderName>,
@@ -598,6 +603,7 @@ impl Route {
                 identifies_tailnet_users,
                 forwards_upgrades,
                 logs_only_failures,
+                strict_transport_security,
                 allowed_client_networks,
                 allowed_paths,
                 identity_header,
@@ -631,10 +637,11 @@ impl Route {
                     route.tailnet_identity = identifies_tailnet_users,
                     route.forwards_upgrades = forwards_upgrades,
                     route.logs_only_failures = logs_only_failures,
+                    route.strict_transport_security = strict_transport_security.as_deref().unwrap_or("off"),
                     route.client_networks = client_networks_label,
                     route.allowed_paths = allowed_paths_label,
                     route.identity_header = identity_header_label,
-                    "routing {{server.address}} to {{upstream.address}} ({{route.access}}, authenticated={{route.authenticated}}, tailnet_identity={{route.tailnet_identity}}, forwards_upgrades={{route.forwards_upgrades}}, logs_only_failures={{route.logs_only_failures}}, client_networks={{route.client_networks}}, allowed_paths={{route.allowed_paths}}, identity_header={{route.identity_header}})",
+                    "routing {{server.address}} to {{upstream.address}} ({{route.access}}, authenticated={{route.authenticated}}, tailnet_identity={{route.tailnet_identity}}, forwards_upgrades={{route.forwards_upgrades}}, logs_only_failures={{route.logs_only_failures}}, strict_transport_security={{route.strict_transport_security}}, client_networks={{route.client_networks}}, allowed_paths={{route.allowed_paths}}, identity_header={{route.identity_header}})",
                 );
             }
             Route::Redirect { target_host } => {
@@ -658,10 +665,20 @@ impl Route {
                 identifies_tailnet_users,
                 forwards_upgrades,
                 logs_only_failures,
+                strict_transport_security,
                 allowed_client_networks,
                 allowed_paths,
                 identity_header,
             } => {
+                let strict_transport_security = strict_transport_security
+                    .map(|value| {
+                        HeaderValue::from_str(&value).map_err(|error| {
+                            HostProxyError::new(format!(
+                                "the Strict-Transport-Security value {value:?} is not a valid header: {error}"
+                            ))
+                        })
+                    })
+                    .transpose()?;
                 let requires_identities = identity_header.is_some();
                 let bearer_token_digests = bearer_token_digest_file_path
                     .map(|digest_file_path| {
@@ -675,6 +692,7 @@ impl Route {
                     identifies_tailnet_users,
                     forwards_upgrades,
                     logs_only_failures,
+                    strict_transport_security,
                     allowed_client_networks,
                     allowed_paths,
                     identity_header,
@@ -693,6 +711,7 @@ pub struct HostProxy {
     tailnet_identity_hostnames: HashSet<String>,
     upgrade_forwarding_hostnames: HashSet<String>,
     failure_logging_hostnames: HashSet<String>,
+    strict_transport_security_by_hostname: HashMap<String, Option<String>>,
     client_networks_by_hostname: HashMap<String, Vec<ClientNetwork>>,
     allowed_paths_by_hostname: HashMap<String, Vec<String>>,
     identity_headers_by_hostname: HashMap<String, HeaderName>,
@@ -712,6 +731,7 @@ impl HostProxy {
             tailnet_identity_hostnames: HashSet::new(),
             upgrade_forwarding_hostnames: HashSet::new(),
             failure_logging_hostnames: HashSet::new(),
+            strict_transport_security_by_hostname: HashMap::new(),
             client_networks_by_hostname: HashMap::new(),
             allowed_paths_by_hostname: HashMap::new(),
             identity_headers_by_hostname: HashMap::new(),
@@ -754,6 +774,7 @@ impl HostProxy {
                 identifies_tailnet_users: false,
                 forwards_upgrades: false,
                 logs_only_failures: false,
+                strict_transport_security: Some(DEFAULT_STRICT_TRANSPORT_SECURITY.to_owned()),
                 allowed_client_networks: None,
                 allowed_paths: None,
                 identity_header: None,
@@ -786,6 +807,7 @@ impl HostProxy {
                 identifies_tailnet_users: false,
                 forwards_upgrades: false,
                 logs_only_failures: false,
+                strict_transport_security: Some(DEFAULT_STRICT_TRANSPORT_SECURITY.to_owned()),
                 allowed_client_networks: None,
                 allowed_paths: None,
                 identity_header: None,
@@ -813,6 +835,17 @@ impl HostProxy {
     pub fn identify_tailnet_users(mut self, hostname: impl Into<String>) -> Self {
         self.tailnet_identity_hostnames
             .insert(hostname.into().to_ascii_lowercase());
+        self
+    }
+
+    #[must_use]
+    pub fn strict_transport_security(
+        mut self,
+        hostname: impl Into<String>,
+        value: Option<String>,
+    ) -> Self {
+        self.strict_transport_security_by_hostname
+            .insert(hostname.into().to_ascii_lowercase(), value);
         self
     }
 
@@ -906,6 +939,7 @@ impl HostProxy {
         self.apply_allowed_paths()?;
         self.apply_upgrade_forwarding()?;
         self.apply_failure_logging()?;
+        self.apply_strict_transport_security()?;
         self.apply_identity_headers()?;
 
         let mut loaded_routes_by_hostname = HashMap::new();
@@ -1079,6 +1113,30 @@ impl HostProxy {
         Ok(())
     }
 
+    fn apply_strict_transport_security(&mut self) -> Result<(), HostProxyError> {
+        for (hostname, value) in self.strict_transport_security_by_hostname.drain() {
+            let Some(Route::Proxy {
+                strict_transport_security,
+                ..
+            }) = self.routes_by_hostname.get_mut(&hostname)
+            else {
+                return Err(HostProxyError::new(format!(
+                    "Strict-Transport-Security is set for {hostname}, which is not a proxied route"
+                )));
+            };
+            if value
+                .as_deref()
+                .is_some_and(|value| value.trim().is_empty())
+            {
+                return Err(HostProxyError::new(format!(
+                    "Strict-Transport-Security for {hostname} is empty; leave it out to turn it off"
+                )));
+            }
+            *strict_transport_security = value;
+        }
+        Ok(())
+    }
+
     fn apply_failure_logging(&mut self) -> Result<(), HostProxyError> {
         for hostname in self.failure_logging_hostnames.drain() {
             let Some(Route::Proxy {
@@ -1164,6 +1222,7 @@ pub struct RequestContext {
     upstream_address: Option<String>,
     forwards_upgrades: bool,
     logs_only_failures: bool,
+    strict_transport_security: Option<HeaderValue>,
     outcome: Option<Outcome>,
     started_at: Option<Instant>,
     tailnet_identity: Option<TailnetIdentity>,
@@ -1357,6 +1416,7 @@ impl ProxyHttp for HostRouter {
             identifies_tailnet_users,
             forwards_upgrades,
             logs_only_failures,
+            strict_transport_security,
             allowed_client_networks,
             allowed_paths,
             identity_header,
@@ -1372,6 +1432,9 @@ impl ProxyHttp for HostRouter {
         };
 
         context.logs_only_failures = *logs_only_failures;
+        context
+            .strict_transport_security
+            .clone_from(strict_transport_security);
         let refusal = client_refusal(
             *access,
             allowed_client_networks.as_deref(),
@@ -1433,6 +1496,27 @@ impl ProxyHttp for HostRouter {
             peer.options.http_upstream_request_policy.h1_upgrade = H1UpgradePolicy::Preserve;
         }
         Ok(Box::new(peer))
+    }
+
+    async fn response_filter(
+        &self,
+        _session: &mut Session,
+        upstream_response: &mut ResponseHeader,
+        context: &mut Self::CTX,
+    ) -> Result<()>
+    where
+        Self::CTX: Send + Sync,
+    {
+        let Some(value) = &context.strict_transport_security else {
+            return Ok(());
+        };
+        if upstream_response
+            .headers
+            .contains_key(STRICT_TRANSPORT_SECURITY_HEADER)
+        {
+            return Ok(());
+        }
+        upstream_response.insert_header(STRICT_TRANSPORT_SECURITY_HEADER, value.clone())
     }
 
     async fn upstream_request_filter(

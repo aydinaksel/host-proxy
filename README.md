@@ -59,6 +59,15 @@ control connection sends often enough to stay open; its DERP relay connections
 do not, which is why a tailnet behind host-proxy should relay through
 Tailscale's DERP servers rather than Headscale's embedded one.
 
+Every proxied route **tells browsers to use HTTPS only**, with
+`Strict-Transport-Security: max-age=31536000` on each response, unless the
+upstream already sends that header, in which case its own value is kept. A
+route can set its own value, such as
+`max-age=63072000; includeSubDomains; preload`, or send none. Add
+`includeSubDomains` or `preload` only once every subdomain serves HTTPS:
+browsers enforce the header for its whole `max-age`, and leaving the preload
+list takes months.
+
 Any proxied route can also **accept only listed networks**: clients outside
 them get a 403 before authentication or proxying, and are logged. It suits a
 public route that only a known service should call, such as a provider's
@@ -98,6 +107,9 @@ The `host-proxy` binary reads these environment variables:
     upgrade, not only WebSocket.
   - `hostname=host:port!failures-only` — proxy that logs only its failed
     requests.
+  - `hostname=host:port!hsts=max-age=63072000; includeSubDomains` — proxy that
+    sends its own Strict-Transport-Security value, and
+    `hostname=host:port!no-hsts` one that sends none.
   - `hostname=host:port!networks=192.0.2.0/24+2001:db8::/32` — proxy that
     accepts only clients inside the `+`-separated networks.
   - `hostname=host:port!paths=/loki/api/v1/push+/api/v1/push` — proxy that
