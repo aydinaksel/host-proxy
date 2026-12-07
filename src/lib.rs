@@ -29,7 +29,7 @@ use pingora::upstreams::peer::H1UpgradePolicy;
 use pingora::Error;
 use pingora::ErrorSource;
 use pingora_limits::rate::Rate;
-use pingora_prometheus::prometheus::{self, IntCounter, IntCounterVec};
+use pingora_prometheus::prometheus::{self, HistogramVec, IntCounter, IntCounterVec};
 use tracing::{event, Level};
 
 pub use crate::client_networks::{ClientNetwork, InvalidClientNetwork};
@@ -356,6 +356,7 @@ pub const DEFAULT_STRICT_TRANSPORT_SECURITY: &str = "max-age=31536000";
 const CLIENT_CLOSED_REQUEST_STATUS: u16 = 499;
 const NO_RESPONSE_STATUS: u16 = 0;
 const FIRST_FAILURE_STATUS: u16 = 400;
+const SWITCHING_PROTOCOLS_STATUS: u16 = 101;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Outcome {
@@ -388,6 +389,7 @@ impl Outcome {
 
 struct RequestMetrics {
     requests_total: IntCounterVec,
+    request_duration_seconds: HistogramVec,
     rate_limited_total: IntCounter,
 }
 
@@ -401,6 +403,16 @@ impl RequestMetrics {
             )
             .map_err(|error| {
                 HostProxyError::new(format!("failed to register the request counter: {error}"))
+            })?,
+            request_duration_seconds: prometheus::register_histogram_vec!(
+                "host_proxy_http_request_duration_seconds",
+                "Time from receiving a request to finishing its response, by routed hostname, leaving out upgraded connections",
+                &["hostname"]
+            )
+            .map_err(|error| {
+                HostProxyError::new(format!(
+                    "failed to register the request duration histogram: {error}"
+                ))
             })?,
             rate_limited_total: prometheus::register_int_counter!(
                 "host_proxy_rate_limited_requests_total",
@@ -1568,12 +1580,20 @@ impl ProxyHttp for HostRouter {
             .with_label_values(&[metrics_hostname, &status_code.to_string()])
             .inc();
 
+        let duration = context
+            .started_at
+            .map_or(Duration::ZERO, |started_at| started_at.elapsed());
+        if status_code != SWITCHING_PROTOCOLS_STATUS {
+            self.request_metrics
+                .request_duration_seconds
+                .with_label_values(&[metrics_hostname])
+                .observe(duration.as_secs_f64());
+        }
+
         if context.logs_only_failures && !is_failure(status_code) {
             return;
         }
-        let duration_milliseconds = context.started_at.map_or(0, |started_at| {
-            u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
-        });
+        let duration_milliseconds = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
         let outcome = context
             .outcome
             .map_or(UNKNOWN_OUTCOME_LABEL, Outcome::as_str);

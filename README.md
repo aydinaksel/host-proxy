@@ -123,23 +123,32 @@ The `host-proxy` binary reads these environment variables:
 
   For example:
   `example.org=127.0.0.1:3000,admin.example.org=127.0.0.1:4000!private,www.example.org=>example.org`
+
 - `HOST_PROXY_CERTIFICATES`: comma-separated `certificate_path:private_key_path`
   pairs, one per certificate to load.
+
 - `HOST_PROXY_RATE_LIMIT_PER_SECOND` (optional): maximum requests per second
   accepted from a single client IP address. Clients over the limit receive a
   429 with `Retry-After: 1` before any routing or authentication work
   happens. Unset means no rate limiting; the NixOS module defaults to 100.
+
 - `HOST_PROXY_HTTPS_ADDRESSES` and `HOST_PROXY_HTTP_ADDRESSES` (optional):
   comma-separated `host:port` addresses to listen on for HTTPS and for the
   HTTP redirect. Default to `0.0.0.0:443,[::]:443` and `0.0.0.0:80,[::]:80`.
+
 - `HOST_PROXY_TAILSCALED_SOCKET` (optional): the tailscaled socket that
   identifying routes ask. Defaults to `/run/tailscale/tailscaled.sock`.
+
 - `HOST_PROXY_METRICS_ADDRESS` (optional): `host:port` to serve Prometheus
   metrics on, e.g. `127.0.0.1:9184`. The endpoint carries no authentication
   of its own, so bind it to loopback or a private interface. Alongside the
   process metrics, `host_proxy_http_requests_total` counts requests by
-  routed hostname and response status, and
-  `host_proxy_rate_limited_requests_total` counts 429s from the rate limit.
+  routed hostname and response status,
+  `host_proxy_http_request_duration_seconds` is a histogram of how long each
+  request took by routed hostname, and
+  `host_proxy_rate_limited_requests_total` counts 429s from the rate limit. The
+  histogram leaves out upgraded connections, whose time is how long the
+  connection stayed open rather than how fast it was answered.
   Every request is also logged as a structured `proxy.request.completed`
   event with method, hostname, path, status, and client address.
 
