@@ -33,7 +33,7 @@ mod tests {
             .expect("no free local port")
     }
 
-    fn start_proxy(https_port: u16, http_port: u16) -> RunningProxy {
+    fn start_proxy(https_port: u16, plaintext_port: u16) -> RunningProxy {
         let process = Command::new(env!("CARGO_BIN_EXE_host-proxy"))
             .env(
                 "HOST_PROXY_ROUTES",
@@ -46,7 +46,7 @@ mod tests {
                 ),
             )
             .env("HOST_PROXY_HTTPS_ADDRESSES", format!("127.0.0.1:{https_port}"))
-            .env("HOST_PROXY_HTTP_ADDRESSES", format!("127.0.0.1:{http_port}"))
+            .env("HOST_PROXY_HTTP_ADDRESSES", format!("127.0.0.1:{plaintext_port}"))
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
@@ -87,11 +87,11 @@ mod tests {
 
     #[test]
     fn accepted_connections_are_answered() {
-        let (https_port, http_port) = (unused_local_port(), unused_local_port());
-        let mut proxy = start_proxy(https_port, http_port);
+        let (https_port, plaintext_port) = (unused_local_port(), unused_local_port());
+        let mut proxy = start_proxy(https_port, plaintext_port);
 
         for attempt in ["first", "second"] {
-            let stream = connect_when_listening(http_port, &mut proxy);
+            let stream = connect_when_listening(plaintext_port, &mut proxy);
             let response = exchange(
                 stream,
                 "GET /quotes?page=2 HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n",
