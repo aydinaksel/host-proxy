@@ -2,14 +2,16 @@
 //!
 //! Scanners request well-known paths of software a site does not run, such as
 //! `wp-login.php`, other PHP files, `.env` files and `.git` directories. A request
-//! whose path has a segment matching a [`ScannerTrap`] is a probe: it is
-//! answered 404 without reaching an upstream and counted against the client's
-//! address. A client that makes [`ScannerBan`]'s number of probes within an
+//! whose path has a segment matching a [`ScannerTrap`] is a probe, and so is a
+//! request whose path still contains a `..` segment after percent-decoding,
+//! since browsers resolve those before sending and only tools probing for path
+//! traversal leave them in. A probe is answered 404 without reaching an
+//! upstream and counted against the client's address. A client that makes [`ScannerBan`]'s number of probes within an
 //! hour is banned for the ban duration, and every request it makes during the
 //! ban is refused before routing, whatever the hostname.
 //!
-//! Paths are matched after the same normalization as [`crate::BlockedPath`],
-//! so `/WP-ADMIN/` and `/blog//wp-admin/../wp-admin` are probes too.
+//! Traps are matched after the same normalization as [`crate::BlockedPath`],
+//! so `/WP-ADMIN/` and `/blog//wp-admin` match a `wp-admin` trap too.
 //!
 //! Probes are counted with [`pingora_limits::rate::Rate`] and bans are held in
 //! a [`pingora_memory_cache::MemoryCache`], both bounded in memory, so a flood
@@ -25,24 +27,26 @@ use std::time::Duration;
 use pingora_limits::rate::Rate;
 use pingora_memory_cache::MemoryCache;
 
-use crate::blocked_paths::normalize;
+use crate::blocked_paths::{has_parent_segment, normalize};
 
 const PROBE_WINDOW: Duration = Duration::from_hours(1);
 const BANNED_CLIENTS_CAPACITY: usize = 65_536;
-const EXTENSION_MARKER: char = '*';
+const WILDCARD: char = '*';
 const FORBIDDEN_TRAP_CHARACTERS: [char; 4] = ['/', '\\', '+', '!'];
 
-/// A path segment, or segment ending, that only scanners request.
+/// A pattern for a path segment that only scanners request.
 ///
-/// `wp-admin` matches a segment named exactly `wp-admin`, and `*.php` matches
-/// any segment ending in `.php`. Matching ignores case.
+/// A `*` at either end stands for any text within the segment, so `wp-admin`
+/// matches only a segment named `wp-admin`, `*.php` any segment ending in
+/// `.php`, `wp-*` any segment starting with `wp-`, and `*xmlrpc*` any segment
+/// containing `xmlrpc`. A trap never spans a `/`. Matching ignores case.
 ///
 /// # Examples
 ///
 /// ```
 /// use host_proxy::ScannerTrap;
 ///
-/// let wordpress: ScannerTrap = "wp-admin".parse().unwrap();
+/// let wordpress: ScannerTrap = "wp-*".parse().unwrap();
 /// let php: ScannerTrap = "*.php".parse().unwrap();
 /// assert_eq!(php.to_string(), "*.php");
 /// ```
@@ -50,8 +54,12 @@ const FORBIDDEN_TRAP_CHARACTERS: [char; 4] = ['/', '\\', '+', '!'];
 pub enum ScannerTrap {
     /// Matches a path segment equal to this text.
     Segment(String),
+    /// Matches a path segment starting with this text.
+    Beginning(String),
     /// Matches a path segment ending in this text.
-    Extension(String),
+    Ending(String),
+    /// Matches a path segment containing this text.
+    Containing(String),
 }
 
 /// Why a scanner trap could not be parsed.
@@ -64,8 +72,9 @@ impl fmt::Display for InvalidScannerTrap {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "invalid scanner trap {:?}, expected a path segment such as wp-admin \
-             or an ending such as *.php, without '/', '\\', '+', '!' or spaces",
+            "invalid scanner trap {:?}, expected a path segment such as wp-admin, \
+             optionally with a '*' at either end such as *.php or wp-*, \
+             without '/', '\\', '+', '!' or spaces",
             self.text
         )
     }
@@ -87,18 +96,24 @@ impl FromStr for ScannerTrap {
         if has_forbidden_character {
             return Err(invalid());
         }
-        let trap = match trimmed.strip_prefix(EXTENSION_MARKER) {
-            Some(ending) => ScannerTrap::Extension(ending.to_lowercase()),
-            None => ScannerTrap::Segment(trimmed.to_lowercase()),
+        let (after_leading, open_start) = match trimmed.strip_prefix(WILDCARD) {
+            Some(rest) => (rest, true),
+            None => (trimmed, false),
         };
-        let pattern = match &trap {
-            ScannerTrap::Segment(segment) => segment,
-            ScannerTrap::Extension(ending) => ending,
+        let (core, open_end) = match after_leading.strip_suffix(WILDCARD) {
+            Some(rest) => (rest, true),
+            None => (after_leading, false),
         };
-        if pattern.is_empty() || pattern.contains(EXTENSION_MARKER) {
+        if core.is_empty() || core.contains(WILDCARD) {
             return Err(invalid());
         }
-        Ok(trap)
+        let pattern = core.to_lowercase();
+        Ok(match (open_start, open_end) {
+            (false, false) => ScannerTrap::Segment(pattern),
+            (false, true) => ScannerTrap::Beginning(pattern),
+            (true, false) => ScannerTrap::Ending(pattern),
+            (true, true) => ScannerTrap::Containing(pattern),
+        })
     }
 }
 
@@ -106,7 +121,9 @@ impl fmt::Display for ScannerTrap {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ScannerTrap::Segment(segment) => formatter.write_str(segment),
-            ScannerTrap::Extension(ending) => write!(formatter, "{EXTENSION_MARKER}{ending}"),
+            ScannerTrap::Beginning(beginning) => write!(formatter, "{beginning}{WILDCARD}"),
+            ScannerTrap::Ending(ending) => write!(formatter, "{WILDCARD}{ending}"),
+            ScannerTrap::Containing(part) => write!(formatter, "{WILDCARD}{part}{WILDCARD}"),
         }
     }
 }
@@ -115,7 +132,9 @@ impl ScannerTrap {
     fn matches(&self, normalized_segment: &str) -> bool {
         match self {
             ScannerTrap::Segment(segment) => normalized_segment == segment,
-            ScannerTrap::Extension(ending) => normalized_segment.ends_with(ending.as_str()),
+            ScannerTrap::Beginning(beginning) => normalized_segment.starts_with(beginning.as_str()),
+            ScannerTrap::Ending(ending) => normalized_segment.ends_with(ending.as_str()),
+            ScannerTrap::Containing(part) => normalized_segment.contains(part.as_str()),
         }
     }
 }
@@ -198,6 +217,9 @@ impl ScannerBans {
     }
 
     pub(crate) fn is_probe(&self, requested_path: &str) -> bool {
+        if has_parent_segment(requested_path) {
+            return true;
+        }
         normalize(requested_path).is_some_and(|normalized| {
             normalized
                 .split('/')
@@ -263,6 +285,51 @@ mod tests {
     }
 
     #[test]
+    fn a_beginning_trap_matches_any_segment_starting_with_it() {
+        let wordpress = bans(&["wp-*", "php*"], 5, SHORT_BAN);
+
+        assert!(wordpress.is_probe("/wp-json/wp/v2/users"));
+        assert!(wordpress.is_probe("/blog/wp-config.php.bak"));
+        assert!(wordpress.is_probe("/phpMyAdmin/"));
+        assert!(wordpress.is_probe("/tools/phpinfo.php"));
+        assert!(!wordpress.is_probe("/wp"));
+        assert!(!wordpress.is_probe("/help/how-wp-works"));
+    }
+
+    #[test]
+    fn a_containing_trap_matches_any_segment_containing_it() {
+        let xmlrpc = bans(&["*xmlrpc*"], 5, SHORT_BAN);
+
+        assert!(xmlrpc.is_probe("/xmlrpc.php"));
+        assert!(xmlrpc.is_probe("/blog/old-XMLRPC-endpoint"));
+        assert!(!xmlrpc.is_probe("/xml/rpc"));
+    }
+
+    #[test]
+    fn a_path_that_climbs_to_a_parent_is_a_probe_without_any_trap_matching() {
+        let unrelated = bans(&["wp-admin"], 5, SHORT_BAN);
+
+        for traversal in [
+            "/../etc/passwd",
+            "/static/../../etc/passwd",
+            "/static/%2e%2e/%2E%2E/etc/passwd",
+            "/static/..%2f..%2fetc/passwd",
+            "/static\\..\\..\\windows\\win.ini",
+        ] {
+            assert!(
+                unrelated.is_probe(traversal),
+                "{traversal} should be a probe"
+            );
+        }
+        for ordinary in ["/static/app.js", "/notes..txt", "/..hidden", "/a.b/c"] {
+            assert!(
+                !unrelated.is_probe(ordinary),
+                "{ordinary} should not be a probe"
+            );
+        }
+    }
+
+    #[test]
     fn dotted_names_such_as_env_and_git_are_trapped() {
         let secrets = bans(&[".env", ".git"], 5, SHORT_BAN);
 
@@ -313,6 +380,9 @@ mod tests {
             "two words",
             "**.php",
             "*.p*p",
+            "**",
+            "***",
+            "wp-**",
         ] {
             assert!(
                 text.parse::<ScannerTrap>().is_err(),
@@ -323,8 +393,16 @@ mod tests {
 
     proptest! {
         #[test]
-        fn a_trap_parses_back_from_its_display(pattern in "[a-z0-9._-]{1,12}", extension in any::<bool>()) {
-            let text = if extension { format!("*{pattern}") } else { pattern };
+        fn a_trap_parses_back_from_its_display(
+            pattern in "[a-z0-9._-]{1,12}",
+            open_start in any::<bool>(),
+            open_end in any::<bool>(),
+        ) {
+            let text = format!(
+                "{}{pattern}{}",
+                if open_start { "*" } else { "" },
+                if open_end { "*" } else { "" },
+            );
             let trap: ScannerTrap = text.parse().unwrap();
 
             prop_assert_eq!(trap.to_string().parse::<ScannerTrap>().unwrap(), trap);

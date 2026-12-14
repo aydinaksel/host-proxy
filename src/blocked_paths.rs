@@ -109,6 +109,18 @@ pub(crate) fn blocks(blocked_paths: &[BlockedPath], requested_path: &str) -> boo
     })
 }
 
+/// Whether `path`, once percent-decoded, has a `..` segment.
+///
+/// Browsers resolve dot segments before sending a request, so one left in
+/// the path comes from a tool probing for path traversal.
+pub(crate) fn has_parent_segment(path: &str) -> bool {
+    percent_decode(path).is_some_and(|decoded| {
+        decoded
+            .split(SEGMENT_SEPARATORS)
+            .any(|segment| segment == PARENT_SEGMENT)
+    })
+}
+
 pub(crate) fn normalize(path: &str) -> Option<String> {
     let decoded = percent_decode(path)?;
     if !decoded.starts_with(SEGMENT_SEPARATORS) {

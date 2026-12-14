@@ -304,28 +304,34 @@ in
       '';
 
       traps = lib.mkOption {
-        type = lib.types.nonEmptyListOf (lib.types.strMatching "[*]?[^*/\\\\+![:space:]]+");
+        type = lib.types.nonEmptyListOf (lib.types.strMatching "[*]?[^*/\\\\+![:space:]]+[*]?");
         default = [
-          "wp-admin"
-          "wp-login.php"
-          "wp-content"
-          "wp-includes"
-          "xmlrpc.php"
+          "wp-*"
+          "wordpress"
+          "joomla"
+          "drupal"
+          "*xmlrpc*"
           "*.php"
+          "php*"
+          "*.cgi"
+          "cgi-bin"
+          "*.asp"
+          "*.aspx"
           ".env"
           ".git"
           ".aws"
-          "phpmyadmin"
-          "cgi-bin"
           "actuator"
           "boaform"
         ];
         description = ''
-          Path segments only scanners request. A plain entry matches a segment
-          exactly, and an entry starting with `*` matches any segment ending
-          in the rest, so `*.php` matches `index.php`. Matching ignores case
-          and is done on the percent-decoded path with its dot segments
-          resolved. Remove any entry a site behind this proxy really serves.
+          Patterns for path segments only scanners request. A `*` at either end
+          stands for any text within the segment: `wp-admin` matches that
+          segment exactly, `*.php` any segment ending in `.php`, `wp-*` any
+          starting with `wp-`, and `*xmlrpc*` any containing `xmlrpc`. Matching
+          ignores case and is done on the percent-decoded path with its dot
+          segments resolved. A path that still climbs to a parent with `..` is
+          always a probe. Remove any entry a site behind this proxy really
+          serves.
         '';
       };
 
