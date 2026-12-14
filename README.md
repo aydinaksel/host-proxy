@@ -80,6 +80,15 @@ string is not compared, and encoded or dot-segment variants are refused rather
 than normalised. It suits an ingest route whose tokens should reach only the
 write endpoints of a store that also serves reads.
 
+Any proxied route can also **refuse listed paths**, and everything beneath
+them, with a 403 before authentication or proxying. Because a block list is
+only as strong as its matching, the requested path is normalized first:
+percent-decoded, lowercased, with repeated slashes, backslashes and dot segments
+resolved, so `/API//ws/` and `/api/%77s` are refused along with `/api/ws`. A
+path that cannot be decoded is refused. The request itself is forwarded
+unchanged. It suits keeping a public route away from an upstream's upload
+endpoints while its downloads stay public.
+
 An authenticated route can also **pass the token's identity upstream**. Each
 line of its digest file then names the identity its token stands for after the
 digest, such as `9f86…0a08 fbrmarble.pan`, and host-proxy sets that identity in
@@ -114,6 +123,8 @@ The `host-proxy` binary reads these environment variables:
     accepts only clients inside the `+`-separated networks.
   - `hostname=host:port!paths=/loki/api/v1/push+/api/v1/push` — proxy that
     forwards only the `+`-separated paths.
+  - `hostname=host:port!blocked-paths=/api/ws+/api/upload` — proxy that refuses
+    the `+`-separated paths and everything beneath them.
   - `hostname=host:port!bearer-sha256=/path/to/digests!identity-header=X-Scope-OrgID`
     — authenticated proxy that passes each token's identity upstream.
   - `hostname=>targethost` — permanent redirect to `https://targethost`.

@@ -30,6 +30,8 @@ let
               "";
           allowedPathsTag =
             if route.allowedPaths != null then "!paths=${lib.concatStringsSep "+" route.allowedPaths}" else "";
+          blockedPathsTag =
+            if route.blockedPaths != null then "!blocked-paths=${lib.concatStringsSep "+" route.blockedPaths}" else "";
           identityHeaderTag =
             if route.identityHeader != null then "!identity-header=${route.identityHeader}" else "";
           tailnetIdentityTag = if route.identifyTailnetUsers then "!tailnet-identity" else "";
@@ -48,7 +50,7 @@ let
             else
               "";
         in
-        "${hostname}=${route.upstreamAddress}${accessTag}${bearerTag}${tailnetIdentityTag}${upgradesTag}${failuresOnlyTag}${strictTransportSecurityTag}${clientNetworksTag}${allowedPathsTag}${identityHeaderTag}"
+        "${hostname}=${route.upstreamAddress}${accessTag}${bearerTag}${tailnetIdentityTag}${upgradesTag}${failuresOnlyTag}${strictTransportSecurityTag}${clientNetworksTag}${allowedPathsTag}${blockedPathsTag}${identityHeaderTag}"
     ) hostProxyConfiguration.routes
   );
   tokenDigest = lib.types.strMatching "[0-9a-fA-F]{64}";
@@ -234,6 +236,21 @@ in
                 serves reads. Null forwards every path.
               '';
             };
+            blockedPaths = lib.mkOption {
+              type = lib.types.nullOr (lib.types.nonEmptyListOf (lib.types.strMatching "/[^,!+[:space:]]*"));
+              default = null;
+              example = [ "/api/ws" "/api/upload" ];
+              description = ''
+                Request paths this route refuses with a 403, together with every
+                path beneath them, before authentication or proxying. The
+                requested path is normalized first: percent-decoded, lowercased,
+                with repeated slashes, backslashes and dot segments resolved, so
+                variants the upstream would treat the same are refused too, and
+                a path that cannot be decoded is refused. Suits keeping a public
+                route away from an upstream's upload endpoints while its
+                downloads stay public. Null refuses no path.
+              '';
+            };
           };
         }
       );
@@ -358,10 +375,14 @@ in
       ++ lib.mapAttrsToList (hostname: route: {
         assertion =
           route.redirectTo == null
-          || (route.bearerTokenDigestsByIdentity == null && route.allowedPaths == null);
+          || (
+            route.bearerTokenDigestsByIdentity == null
+            && route.allowedPaths == null
+            && route.blockedPaths == null
+          );
         message = ''
-          services.hostProxy.routes."${hostname}" sets bearerTokenDigestsByIdentity
-          or allowedPaths on a redirect, which never reaches an upstream.
+          services.hostProxy.routes."${hostname}" sets bearerTokenDigestsByIdentity,
+          allowedPaths or blockedPaths on a redirect, which never reaches an upstream.
         '';
       }) hostProxyConfiguration.routes
       ++ lib.mapAttrsToList (hostname: route: {

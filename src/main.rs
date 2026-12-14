@@ -2,7 +2,9 @@ use std::convert::Infallible;
 use std::env;
 use std::process::ExitCode;
 
-use host_proxy::{Access, Certificate, ClientNetwork, HeaderName, HostProxy, HostProxyError};
+use host_proxy::{
+    Access, BlockedPath, Certificate, ClientNetwork, HeaderName, HostProxy, HostProxyError,
+};
 use tracing::{event, Level};
 
 const ROUTES_ENVIRONMENT_VARIABLE: &str = "HOST_PROXY_ROUTES";
@@ -21,6 +23,7 @@ const DEFAULT_LOG_FILTER: &str =
     "info,pingora_core::services::listening=off,pingora_core::apps=off";
 const CLIENT_NETWORKS_TAG_PREFIX: &str = "networks=";
 const ALLOWED_PATHS_TAG_PREFIX: &str = "paths=";
+const BLOCKED_PATHS_TAG_PREFIX: &str = "blocked-paths=";
 const IDENTITY_HEADER_TAG_PREFIX: &str = "identity-header=";
 const LIST_SEPARATOR: char = '+';
 
@@ -69,6 +72,24 @@ fn parse_allowed_paths(paths: &str) -> Vec<String> {
         .collect()
 }
 
+fn parse_blocked_paths(paths: &str) -> Result<Vec<BlockedPath>, HostProxyError> {
+    let parsed: Vec<BlockedPath> = paths
+        .split(LIST_SEPARATOR)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(|path| {
+            path.parse()
+                .map_err(|error: host_proxy::InvalidBlockedPath| {
+                    HostProxyError::new(error.to_string())
+                })
+        })
+        .collect::<Result<_, _>>()?;
+    if parsed.is_empty() {
+        return Err(HostProxyError::new("the blocked-paths tag lists no paths"));
+    }
+    Ok(parsed)
+}
+
 fn parse_identity_header(header: &str) -> Result<HeaderName, HostProxyError> {
     HeaderName::from_bytes(header.trim().as_bytes()).map_err(|error| {
         HostProxyError::new(format!("invalid identity header {header:?}: {error}"))
@@ -82,101 +103,128 @@ fn add_route_entry(proxy: HostProxy, route_entry: &str) -> Result<HostProxy, Hos
              expected hostname=address, hostname=address!private, \
              hostname=address!bearer-sha256=/path/to/digests, hostname=address!tailnet-identity, hostname=address!upgrades, hostname=address!failures-only, hostname=address!no-hsts, \
              hostname=address!networks=192.0.2.0/24+198.51.100.0/24, \
-             hostname=address!paths=/write+/push, hostname=address!identity-header=X-Scope-OrgID, \
+             hostname=address!paths=/write+/push, hostname=address!blocked-paths=/api/upload+/api/ws, \
+             hostname=address!identity-header=X-Scope-OrgID, \
              or hostname=>redirecthost"
         )));
     };
 
-    let proxy = if let Some(redirect_host) = target.strip_prefix('>') {
-        proxy.redirect(hostname.trim(), redirect_host.trim())
-    } else {
-        let mut tags = target.split('!');
-        let upstream_address = tags.next().unwrap_or(target).trim();
+    let hostname = hostname.trim();
+    if let Some(redirect_host) = target.strip_prefix('>') {
+        return Ok(proxy.redirect(hostname, redirect_host.trim()));
+    }
+    let mut tags = target.split('!');
+    let upstream_address = tags.next().unwrap_or(target).trim();
+    Ok(RouteTags::parse(tags)?.apply(proxy, hostname, upstream_address))
+}
 
-        let mut access = Access::Public;
-        let mut token_digest_file_path = None;
-        let mut identifies_tailnet_users = false;
-        let mut forwards_upgrades = false;
-        let mut logs_only_failures = false;
-        let mut strict_transport_security = None;
-        let mut allowed_client_networks = None;
-        let mut allowed_paths = None;
-        let mut identity_header = None;
+#[derive(Default)]
+enum StrictTransportSecurityChoice {
+    #[default]
+    Default,
+    Off,
+    Header(String),
+}
 
+#[derive(Default)]
+struct RouteTags {
+    access: Option<Access>,
+    token_digest_file_path: Option<String>,
+    identifies_tailnet_users: bool,
+    forwards_upgrades: bool,
+    logs_only_failures: bool,
+    strict_transport_security: StrictTransportSecurityChoice,
+    allowed_client_networks: Option<Vec<ClientNetwork>>,
+    allowed_paths: Option<Vec<String>>,
+    blocked_paths: Option<Vec<BlockedPath>>,
+    identity_header: Option<HeaderName>,
+}
+
+impl RouteTags {
+    fn parse<'tag>(tags: impl Iterator<Item = &'tag str>) -> Result<Self, HostProxyError> {
+        let mut parsed = RouteTags::default();
         for tag in tags {
-            let tag = tag.trim();
-            if let Some(path) = tag.strip_prefix("bearer-sha256=") {
-                token_digest_file_path = Some(path.trim().to_string());
-            } else if tag == TAILNET_IDENTITY_TAG {
-                identifies_tailnet_users = true;
-            } else if tag == UPGRADES_TAG {
-                forwards_upgrades = true;
-            } else if tag == FAILURES_ONLY_TAG {
-                logs_only_failures = true;
-            } else if tag == NO_STRICT_TRANSPORT_SECURITY_TAG {
-                strict_transport_security = Some(None);
-            } else if let Some(value) = tag.strip_prefix(STRICT_TRANSPORT_SECURITY_TAG_PREFIX) {
-                strict_transport_security = Some(Some(value.trim().to_string()));
-            } else if let Some(networks) = tag.strip_prefix(CLIENT_NETWORKS_TAG_PREFIX) {
-                allowed_client_networks = Some(parse_client_networks(networks)?);
-            } else if let Some(paths) = tag.strip_prefix(ALLOWED_PATHS_TAG_PREFIX) {
-                allowed_paths = Some(parse_allowed_paths(paths));
-            } else if let Some(header) = tag.strip_prefix(IDENTITY_HEADER_TAG_PREFIX) {
-                identity_header = Some(parse_identity_header(header)?);
-            } else {
-                access = match tag {
-                    "private" => Access::Private,
-                    "public" => Access::Public,
-                    other => {
-                        return Err(HostProxyError::new(format!(
-                            "unknown route tag {other:?}, expected 'private', 'public', \
-                             'tailnet-identity', 'upgrades', 'failures-only', 'hsts=...', 'no-hsts', 'networks=...', 'paths=...', 'identity-header=...', \
-                             or 'bearer-sha256=/path/to/digests'"
-                        )));
-                    }
-                };
-            }
+            parsed.read(tag.trim())?;
         }
+        Ok(parsed)
+    }
 
-        let routed = match token_digest_file_path {
-            Some(path) => {
-                proxy.authenticated_route(hostname.trim(), upstream_address, access, path)
-            }
-            None => proxy.route(hostname.trim(), upstream_address, access),
-        };
-        let identified = if identifies_tailnet_users {
-            routed.identify_tailnet_users(hostname.trim())
+    fn read(&mut self, tag: &str) -> Result<(), HostProxyError> {
+        if let Some(path) = tag.strip_prefix("bearer-sha256=") {
+            self.token_digest_file_path = Some(path.trim().to_string());
+        } else if tag == TAILNET_IDENTITY_TAG {
+            self.identifies_tailnet_users = true;
+        } else if tag == UPGRADES_TAG {
+            self.forwards_upgrades = true;
+        } else if tag == FAILURES_ONLY_TAG {
+            self.logs_only_failures = true;
+        } else if tag == NO_STRICT_TRANSPORT_SECURITY_TAG {
+            self.strict_transport_security = StrictTransportSecurityChoice::Off;
+        } else if let Some(value) = tag.strip_prefix(STRICT_TRANSPORT_SECURITY_TAG_PREFIX) {
+            self.strict_transport_security =
+                StrictTransportSecurityChoice::Header(value.trim().to_string());
+        } else if let Some(networks) = tag.strip_prefix(CLIENT_NETWORKS_TAG_PREFIX) {
+            self.allowed_client_networks = Some(parse_client_networks(networks)?);
+        } else if let Some(paths) = tag.strip_prefix(BLOCKED_PATHS_TAG_PREFIX) {
+            self.blocked_paths = Some(parse_blocked_paths(paths)?);
+        } else if let Some(paths) = tag.strip_prefix(ALLOWED_PATHS_TAG_PREFIX) {
+            self.allowed_paths = Some(parse_allowed_paths(paths));
+        } else if let Some(header) = tag.strip_prefix(IDENTITY_HEADER_TAG_PREFIX) {
+            self.identity_header = Some(parse_identity_header(header)?);
         } else {
-            routed
-        };
-        let upgrading = if forwards_upgrades {
-            identified.forward_upgrades(hostname.trim())
-        } else {
-            identified
-        };
-        let quietened = if logs_only_failures {
-            upgrading.log_only_failures(hostname.trim())
-        } else {
-            upgrading
-        };
-        let secured = match strict_transport_security {
-            Some(value) => quietened.strict_transport_security(hostname.trim(), value),
-            None => quietened,
-        };
-        let restricted_to_networks = match allowed_client_networks {
-            Some(networks) => secured.allow_clients_from(hostname.trim(), networks),
-            None => secured,
-        };
-        let restricted_to_paths = match allowed_paths {
-            Some(paths) => restricted_to_networks.allow_paths(hostname.trim(), paths),
-            None => restricted_to_networks,
-        };
-        match identity_header {
-            Some(header) => restricted_to_paths.pass_token_identity(hostname.trim(), header),
-            None => restricted_to_paths,
+            self.access = Some(match tag {
+                "private" => Access::Private,
+                "public" => Access::Public,
+                other => {
+                    return Err(HostProxyError::new(format!(
+                        "unknown route tag {other:?}, expected 'private', 'public', \
+                         'tailnet-identity', 'upgrades', 'failures-only', 'hsts=...', 'no-hsts', 'networks=...', 'paths=...', 'blocked-paths=...', 'identity-header=...', \
+                         or 'bearer-sha256=/path/to/digests'"
+                    )));
+                }
+            });
         }
-    };
-    Ok(proxy)
+        Ok(())
+    }
+
+    fn apply(self, proxy: HostProxy, hostname: &str, upstream_address: &str) -> HostProxy {
+        let access = self.access.unwrap_or(Access::Public);
+        let mut proxy = match self.token_digest_file_path {
+            Some(path) => proxy.authenticated_route(hostname, upstream_address, access, path),
+            None => proxy.route(hostname, upstream_address, access),
+        };
+        if self.identifies_tailnet_users {
+            proxy = proxy.identify_tailnet_users(hostname);
+        }
+        if self.forwards_upgrades {
+            proxy = proxy.forward_upgrades(hostname);
+        }
+        if self.logs_only_failures {
+            proxy = proxy.log_only_failures(hostname);
+        }
+        match self.strict_transport_security {
+            StrictTransportSecurityChoice::Default => {}
+            StrictTransportSecurityChoice::Off => {
+                proxy = proxy.strict_transport_security(hostname, None);
+            }
+            StrictTransportSecurityChoice::Header(value) => {
+                proxy = proxy.strict_transport_security(hostname, Some(value));
+            }
+        }
+        if let Some(networks) = self.allowed_client_networks {
+            proxy = proxy.allow_clients_from(hostname, networks);
+        }
+        if let Some(paths) = self.allowed_paths {
+            proxy = proxy.allow_paths(hostname, paths);
+        }
+        if let Some(paths) = self.blocked_paths {
+            proxy = proxy.block_paths(hostname, paths);
+        }
+        if let Some(header) = self.identity_header {
+            proxy = proxy.pass_token_identity(hostname, header);
+        }
+        proxy
+    }
 }
 
 fn main() -> ExitCode {

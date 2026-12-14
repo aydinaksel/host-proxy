@@ -32,10 +32,12 @@ use pingora_limits::rate::Rate;
 use pingora_prometheus::prometheus::{self, HistogramVec, IntCounter, IntCounterVec};
 use tracing::{event, Level};
 
+pub use crate::blocked_paths::{BlockedPath, InvalidBlockedPath};
 pub use crate::client_networks::{ClientNetwork, InvalidClientNetwork};
 pub use crate::tailnet::DEFAULT_TAILSCALED_SOCKET_PATH;
 use crate::tailnet::{TailnetIdentity, TailnetWhois};
 
+mod blocked_paths;
 mod client_networks;
 mod tailnet;
 
@@ -368,6 +370,7 @@ enum Outcome {
     PrivateRouteForbidden,
     ClientNetworkForbidden,
     PathForbidden,
+    PathBlocked,
     Unauthenticated,
 }
 
@@ -382,6 +385,7 @@ impl Outcome {
             Outcome::PrivateRouteForbidden => "private_route_forbidden",
             Outcome::ClientNetworkForbidden => "client_network_forbidden",
             Outcome::PathForbidden => "path_forbidden",
+            Outcome::PathBlocked => "path_blocked",
             Outcome::Unauthenticated => "unauthenticated",
         }
     }
@@ -580,6 +584,7 @@ enum Route {
         strict_transport_security: Option<String>,
         allowed_client_networks: Option<Vec<ClientNetwork>>,
         allowed_paths: Option<Vec<String>>,
+        blocked_paths: Vec<BlockedPath>,
         identity_header: Option<HeaderName>,
     },
     Redirect {
@@ -598,6 +603,7 @@ enum LoadedRoute {
         strict_transport_security: Option<HeaderValue>,
         allowed_client_networks: Option<Vec<ClientNetwork>>,
         allowed_paths: Option<Vec<String>>,
+        blocked_paths: Vec<BlockedPath>,
         identity_header: Option<HeaderName>,
     },
     Redirect {
@@ -618,6 +624,7 @@ impl Route {
                 strict_transport_security,
                 allowed_client_networks,
                 allowed_paths,
+                blocked_paths,
                 identity_header,
             } => {
                 let client_networks_label = allowed_client_networks.as_ref().map_or_else(
@@ -633,6 +640,15 @@ impl Route {
                 let allowed_paths_label = allowed_paths
                     .as_ref()
                     .map_or_else(|| "any".to_string(), |paths| paths.join(" "));
+                let blocked_paths_label = if blocked_paths.is_empty() {
+                    "none".to_string()
+                } else {
+                    blocked_paths
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
                 let identity_header_label =
                     identity_header.as_ref().map_or("none", HeaderName::as_str);
                 let access_label = match access {
@@ -652,8 +668,9 @@ impl Route {
                     route.strict_transport_security = strict_transport_security.as_deref().unwrap_or("off"),
                     route.client_networks = client_networks_label,
                     route.allowed_paths = allowed_paths_label,
+                    route.blocked_paths = blocked_paths_label,
                     route.identity_header = identity_header_label,
-                    "routing {{server.address}} to {{upstream.address}} ({{route.access}}, authenticated={{route.authenticated}}, tailnet_identity={{route.tailnet_identity}}, forwards_upgrades={{route.forwards_upgrades}}, logs_only_failures={{route.logs_only_failures}}, strict_transport_security={{route.strict_transport_security}}, client_networks={{route.client_networks}}, allowed_paths={{route.allowed_paths}}, identity_header={{route.identity_header}})",
+                    "routing {{server.address}} to {{upstream.address}} ({{route.access}}, authenticated={{route.authenticated}}, tailnet_identity={{route.tailnet_identity}}, forwards_upgrades={{route.forwards_upgrades}}, logs_only_failures={{route.logs_only_failures}}, strict_transport_security={{route.strict_transport_security}}, client_networks={{route.client_networks}}, allowed_paths={{route.allowed_paths}}, blocked_paths={{route.blocked_paths}}, identity_header={{route.identity_header}})",
                 );
             }
             Route::Redirect { target_host } => {
@@ -680,6 +697,7 @@ impl Route {
                 strict_transport_security,
                 allowed_client_networks,
                 allowed_paths,
+                blocked_paths,
                 identity_header,
             } => {
                 let strict_transport_security = strict_transport_security
@@ -707,6 +725,7 @@ impl Route {
                     strict_transport_security,
                     allowed_client_networks,
                     allowed_paths,
+                    blocked_paths,
                     identity_header,
                 })
             }
@@ -726,6 +745,7 @@ pub struct HostProxy {
     strict_transport_security_by_hostname: HashMap<String, Option<String>>,
     client_networks_by_hostname: HashMap<String, Vec<ClientNetwork>>,
     allowed_paths_by_hostname: HashMap<String, Vec<String>>,
+    blocked_paths_by_hostname: HashMap<String, Vec<BlockedPath>>,
     identity_headers_by_hostname: HashMap<String, HeaderName>,
     tailscaled_socket_path: String,
     https_addresses: Vec<String>,
@@ -746,6 +766,7 @@ impl HostProxy {
             strict_transport_security_by_hostname: HashMap::new(),
             client_networks_by_hostname: HashMap::new(),
             allowed_paths_by_hostname: HashMap::new(),
+            blocked_paths_by_hostname: HashMap::new(),
             identity_headers_by_hostname: HashMap::new(),
             tailscaled_socket_path: DEFAULT_TAILSCALED_SOCKET_PATH.to_string(),
             https_addresses: DEFAULT_HTTPS_ADDRESSES.map(str::to_string).to_vec(),
@@ -789,6 +810,7 @@ impl HostProxy {
                 strict_transport_security: Some(DEFAULT_STRICT_TRANSPORT_SECURITY.to_owned()),
                 allowed_client_networks: None,
                 allowed_paths: None,
+                blocked_paths: Vec::new(),
                 identity_header: None,
             },
         );
@@ -822,6 +844,7 @@ impl HostProxy {
                 strict_transport_security: Some(DEFAULT_STRICT_TRANSPORT_SECURITY.to_owned()),
                 allowed_client_networks: None,
                 allowed_paths: None,
+                blocked_paths: Vec::new(),
                 identity_header: None,
             },
         );
@@ -905,6 +928,23 @@ impl HostProxy {
         self
     }
 
+    /// Refuse requests for `hostname` whose path is one of `paths` or lies
+    /// beneath one, answering 403 before authentication or proxying.
+    ///
+    /// Unlike [`HostProxy::allow_paths`], the requested path is normalized
+    /// before it is compared: percent-decoded, lowercased, with repeated
+    /// slashes, backslashes and dot segments resolved, so a variant the
+    /// upstream would route the same way is refused too. A path that cannot be
+    /// normalized is refused. This suits keeping a public route away from an
+    /// upstream's write endpoints, such as the upload endpoints of a file
+    /// sharing service whose downloads must stay public.
+    #[must_use]
+    pub fn block_paths(mut self, hostname: impl Into<String>, paths: Vec<BlockedPath>) -> Self {
+        self.blocked_paths_by_hostname
+            .insert(hostname.into().to_ascii_lowercase(), paths);
+        self
+    }
+
     /// Pass the identity of the presented bearer token upstream in `header`.
     ///
     /// The route must be an [`HostProxy::authenticated_route`], and every
@@ -949,6 +989,7 @@ impl HostProxy {
         self.apply_tailnet_identity();
         self.apply_client_networks()?;
         self.apply_allowed_paths()?;
+        self.apply_blocked_paths()?;
         self.apply_upgrade_forwarding()?;
         self.apply_failure_logging()?;
         self.apply_strict_transport_security()?;
@@ -1106,6 +1147,25 @@ impl HostProxy {
                 )));
             };
             *allowed_paths = Some(paths);
+        }
+        Ok(())
+    }
+
+    fn apply_blocked_paths(&mut self) -> Result<(), HostProxyError> {
+        for (hostname, paths) in self.blocked_paths_by_hostname.drain() {
+            if paths.is_empty() {
+                return Err(HostProxyError::new(format!(
+                    "blocked paths for {hostname} list no paths"
+                )));
+            }
+            let Some(Route::Proxy { blocked_paths, .. }) =
+                self.routes_by_hostname.get_mut(&hostname)
+            else {
+                return Err(HostProxyError::new(format!(
+                    "blocked paths are set for {hostname}, which is not a proxied route"
+                )));
+            };
+            *blocked_paths = paths;
         }
         Ok(())
     }
@@ -1431,6 +1491,7 @@ impl ProxyHttp for HostRouter {
             strict_transport_security,
             allowed_client_networks,
             allowed_paths,
+            blocked_paths,
             identity_header,
         } = route
         else {
@@ -1455,6 +1516,10 @@ impl ProxyHttp for HostRouter {
         .or_else(|| {
             (!admits_path(allowed_paths.as_deref(), session.req_header().uri.path()))
                 .then_some(Outcome::PathForbidden)
+        })
+        .or_else(|| {
+            blocked_paths::blocks(blocked_paths, session.req_header().uri.path())
+                .then_some(Outcome::PathBlocked)
         });
         if let Some(refusal) = refusal {
             context.outcome = Some(refusal);
