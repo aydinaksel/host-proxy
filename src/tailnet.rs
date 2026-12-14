@@ -1,8 +1,10 @@
-use std::collections::HashMap;
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
+use async_trait::async_trait;
+use pingora_memory_cache::{Lookup, RTCache};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -14,6 +16,7 @@ pub(crate) const USER_NAME_HEADER: &str = "x-tailnet-user-name";
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_millis(500);
 const CACHE_LIFETIME: Duration = Duration::from_mins(1);
+const CACHED_IDENTITIES: usize = 1024;
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 const WHOIS_HTTP_VERSION_WITHOUT_CHUNKED_BODIES: &str = "HTTP/1.0";
 const LOCAL_API_HOST: &str = "local-tailscaled.sock";
@@ -40,14 +43,62 @@ struct UserProfile {
     display_name: String,
 }
 
-struct CachedIdentity {
-    looked_up_at: Instant,
-    identity: TailnetIdentity,
+pub(crate) struct TailnetWhois {
+    socket_path: Arc<str>,
+    identities_by_address: RTCache<IpAddr, TailnetIdentity, WhoisLookup, WhoisRequest>,
 }
 
-pub(crate) struct TailnetWhois {
-    socket_path: String,
-    identities_by_address: Mutex<HashMap<IpAddr, CachedIdentity>>,
+struct WhoisRequest {
+    socket_path: Arc<str>,
+    client: SocketAddr,
+}
+
+struct WhoisLookup;
+
+#[derive(Debug)]
+struct WhoisFailure(String);
+
+impl fmt::Display for WhoisFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for WhoisFailure {}
+
+#[async_trait]
+impl Lookup<IpAddr, TailnetIdentity, WhoisRequest> for WhoisLookup {
+    async fn lookup(
+        _address: &IpAddr,
+        request: Option<&WhoisRequest>,
+    ) -> Result<(TailnetIdentity, Option<Duration>), Box<dyn std::error::Error + Send + Sync>> {
+        let request =
+            request.ok_or_else(|| WhoisFailure("no client was given to look up".to_string()))?;
+        let client = request.client;
+        match tokio::time::timeout(LOOKUP_TIMEOUT, look_up(&request.socket_path, client)).await {
+            Ok(Ok(identity)) => Ok((identity, Some(CACHE_LIFETIME))),
+            Ok(Err(error)) => {
+                event!(
+                    name: "proxy.tailnet.lookup_failed",
+                    Level::WARN,
+                    client.address = client.to_string(),
+                    error.message = error,
+                    "could not identify tailnet client {{client.address}}: {{error.message}}",
+                );
+                Err(Box::new(WhoisFailure(error)))
+            }
+            Err(elapsed) => {
+                event!(
+                    name: "proxy.tailnet.lookup_timed_out",
+                    Level::WARN,
+                    client.address = client.to_string(),
+                    error.message = elapsed.to_string(),
+                    "tailscaled did not identify {{client.address}} in time: {{error.message}}",
+                );
+                Err(Box::new(WhoisFailure(elapsed.to_string())))
+            }
+        }
+    }
 }
 
 fn is_tailnet_address(address: IpAddr) -> bool {
@@ -91,8 +142,12 @@ fn parse_whois_response(response: &[u8]) -> Result<TailnetIdentity, String> {
 impl TailnetWhois {
     pub(crate) fn new(socket_path: String) -> Self {
         TailnetWhois {
-            socket_path,
-            identities_by_address: Mutex::new(HashMap::new()),
+            socket_path: Arc::from(socket_path),
+            identities_by_address: RTCache::new(
+                CACHED_IDENTITIES,
+                Some(LOOKUP_TIMEOUT),
+                Some(LOOKUP_TIMEOUT),
+            ),
         }
     }
 
@@ -100,88 +155,155 @@ impl TailnetWhois {
         if !is_tailnet_address(client.ip()) {
             return None;
         }
-        if let Some(identity) = self.cached(client.ip()) {
-            return Some(identity);
-        }
-        let lookup_result = tokio::time::timeout(LOOKUP_TIMEOUT, self.look_up(client)).await;
-        let identity = match lookup_result {
-            Ok(Ok(identity)) => identity,
-            Ok(Err(error)) => {
-                event!(
-                    name: "proxy.tailnet.lookup_failed",
-                    Level::WARN,
-                    client.address = client.to_string(),
-                    error.message = error,
-                    "could not identify tailnet client {{client.address}}: {{error.message}}",
-                );
-                return None;
-            }
-            Err(elapsed) => {
-                event!(
-                    name: "proxy.tailnet.lookup_timed_out",
-                    Level::WARN,
-                    client.address = client.to_string(),
-                    error.message = elapsed.to_string(),
-                    "tailscaled did not identify {{client.address}} in time: {{error.message}}",
-                );
-                return None;
-            }
+        let request = WhoisRequest {
+            socket_path: Arc::clone(&self.socket_path),
+            client,
         };
-        self.remember(client.ip(), identity.clone());
-        Some(identity)
-    }
-
-    fn cached(&self, address: IpAddr) -> Option<TailnetIdentity> {
-        let identities = self
+        let (identity, _cache_status) = self
             .identities_by_address
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        identities
-            .get(&address)
-            .filter(|cached| cached.looked_up_at.elapsed() < CACHE_LIFETIME)
-            .map(|cached| cached.identity.clone())
+            .get(&client.ip(), Some(CACHE_LIFETIME), Some(&request))
+            .await;
+        identity.ok()
     }
+}
 
-    fn remember(&self, address: IpAddr, identity: TailnetIdentity) {
-        let mut identities = self
-            .identities_by_address
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        identities.insert(
-            address,
-            CachedIdentity {
-                looked_up_at: Instant::now(),
-                identity,
-            },
-        );
-    }
-
-    async fn look_up(&self, client: SocketAddr) -> Result<TailnetIdentity, String> {
-        let mut stream = UnixStream::connect(&self.socket_path)
-            .await
-            .map_err(|error| format!("failed to connect to {}: {error}", self.socket_path))?;
-        let request = format!(
-            "GET /localapi/v0/whois?addr={client} {WHOIS_HTTP_VERSION_WITHOUT_CHUNKED_BODIES}\r\nHost: {LOCAL_API_HOST}\r\n\r\n"
-        );
-        stream
-            .write_all(request.as_bytes())
-            .await
-            .map_err(|error| format!("failed to send the whois request: {error}"))?;
-        let mut response = Vec::new();
-        (&mut stream)
-            .take(MAX_RESPONSE_BYTES)
-            .read_to_end(&mut response)
-            .await
-            .map_err(|error| format!("failed to read the whois response: {error}"))?;
-        parse_whois_response(&response)
-    }
+async fn look_up(socket_path: &str, client: SocketAddr) -> Result<TailnetIdentity, String> {
+    let mut stream = UnixStream::connect(socket_path)
+        .await
+        .map_err(|error| format!("failed to connect to {socket_path}: {error}"))?;
+    let request = format!(
+        "GET /localapi/v0/whois?addr={client} {WHOIS_HTTP_VERSION_WITHOUT_CHUNKED_BODIES}\r\nHost: {LOCAL_API_HOST}\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|error| format!("failed to send the whois request: {error}"))?;
+    let mut response = Vec::new();
+    (&mut stream)
+        .take(MAX_RESPONSE_BYTES)
+        .read_to_end(&mut response)
+        .await
+        .map_err(|error| format!("failed to read the whois response: {error}"))?;
+    parse_whois_response(&response)
 }
 
 #[cfg(test)]
 mod tests {
     use std::net::IpAddr;
 
-    use super::{is_tailnet_address, parse_whois_response, TailnetIdentity};
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    use super::{is_tailnet_address, parse_whois_response, TailnetIdentity, TailnetWhois};
+
+    const KNOWN_USER_RESPONSE: &[u8] = b"HTTP/1.0 200 OK\r\n\r\n\
+        {\"UserProfile\":{\"LoginName\":\"aydin@\",\"DisplayName\":\"Aydin Aksel\"}}";
+    const UNKNOWN_ADDRESS_RESPONSE: &[u8] = b"HTTP/1.0 404 Not Found\r\n\r\nno match\n";
+    const SLOW_ANSWER: Duration = Duration::from_millis(100);
+
+    struct FakeTailscaled {
+        socket_path: PathBuf,
+        lookups: Arc<AtomicUsize>,
+    }
+
+    impl Drop for FakeTailscaled {
+        fn drop(&mut self) {
+            if let Err(error) = std::fs::remove_file(&self.socket_path) {
+                eprintln!("failed to remove the fake tailscaled socket: {error}");
+            }
+        }
+    }
+
+    fn start_fake_tailscaled(name: &str, response: &'static [u8]) -> FakeTailscaled {
+        let socket_path =
+            std::env::temp_dir().join(format!("host-proxy-{name}-{}.sock", std::process::id()));
+        if socket_path.exists() {
+            std::fs::remove_file(&socket_path).unwrap();
+        }
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let counted_lookups = Arc::clone(&lookups);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counted_lookups.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut request = [0u8; 1024];
+                    let _ = stream.read(&mut request).await.unwrap();
+                    tokio::time::sleep(SLOW_ANSWER).await;
+                    stream.write_all(response).await.unwrap();
+                });
+            }
+        });
+        FakeTailscaled {
+            socket_path,
+            lookups,
+        }
+    }
+
+    fn whois_for(tailscaled: &FakeTailscaled) -> TailnetWhois {
+        TailnetWhois::new(tailscaled.socket_path.to_string_lossy().into_owned())
+    }
+
+    fn tailnet_client() -> SocketAddr {
+        "100.64.0.5:41641".parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_from_one_address_share_a_single_lookup() {
+        let tailscaled = start_fake_tailscaled("coalesced", KNOWN_USER_RESPONSE);
+        let whois = whois_for(&tailscaled);
+
+        let (first, second, third) = tokio::join!(
+            whois.identify(tailnet_client()),
+            whois.identify(tailnet_client()),
+            whois.identify(tailnet_client()),
+        );
+
+        for identity in [first, second, third] {
+            assert_eq!(identity.unwrap().login_name, "aydin@");
+        }
+        assert_eq!(tailscaled.lookups.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_cached_identity_is_answered_without_asking_tailscaled() {
+        let tailscaled = start_fake_tailscaled("cached", KNOWN_USER_RESPONSE);
+        let whois = whois_for(&tailscaled);
+
+        whois.identify(tailnet_client()).await.unwrap();
+        whois.identify(tailnet_client()).await.unwrap();
+
+        assert_eq!(tailscaled.lookups.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_lookup_is_not_cached() {
+        let tailscaled = start_fake_tailscaled("failed", UNKNOWN_ADDRESS_RESPONSE);
+        let whois = whois_for(&tailscaled);
+
+        assert_eq!(whois.identify(tailnet_client()).await, None);
+        assert_eq!(whois.identify(tailnet_client()).await, None);
+
+        assert_eq!(tailscaled.lookups.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_client_outside_the_tailnet_is_never_looked_up() {
+        let tailscaled = start_fake_tailscaled("outside", KNOWN_USER_RESPONSE);
+        let whois = whois_for(&tailscaled);
+
+        assert_eq!(
+            whois.identify("203.0.113.7:443".parse().unwrap()).await,
+            None
+        );
+        assert_eq!(tailscaled.lookups.load(Ordering::SeqCst), 0);
+    }
 
     fn parsed(address: &str) -> IpAddr {
         address.parse().expect("invalid test address")
