@@ -1,16 +1,21 @@
+//! Client address ranges a route accepts, such as a provider's outbound ranges.
+
 use std::fmt;
 use std::net::IpAddr;
 use std::str::FromStr;
 
-const IPV4_ADDRESS_BITS: u8 = 32;
-const IPV6_ADDRESS_BITS: u8 = 128;
+use ipnet::IpNet;
 
+/// An address range in prefix notation, such as `192.0.2.0/24`.
+///
+/// An IPv4 client that reaches the proxy as an IPv4-mapped IPv6 address is
+/// matched against IPv4 ranges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClientNetwork {
-    network_address: IpAddr,
-    prefix_length_bits: u8,
+    network: IpNet,
 }
 
+/// Why a client network could not be parsed.
 #[derive(Debug, PartialEq, Eq)]
 pub struct InvalidClientNetwork {
     text: String,
@@ -27,67 +32,34 @@ impl fmt::Display for InvalidClientNetwork {
     }
 }
 
+impl std::error::Error for InvalidClientNetwork {}
+
 impl FromStr for ClientNetwork {
     type Err = InvalidClientNetwork;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let invalid = |reason: String| InvalidClientNetwork {
-            text: text.to_string(),
-            reason,
-        };
-        let (address_text, prefix_text) = text
+        let network = text
             .trim()
-            .split_once('/')
-            .ok_or_else(|| invalid("no prefix length".to_string()))?;
-        let network_address: IpAddr = address_text
-            .parse()
-            .map_err(|error| invalid(format!("address: {error}")))?;
-        let prefix_length_bits: u8 = prefix_text
-            .parse()
-            .map_err(|error| invalid(format!("prefix length: {error}")))?;
-        if prefix_length_bits > address_bits(network_address) {
-            return Err(invalid(format!(
-                "a prefix of {prefix_length_bits} bits is longer than the address"
-            )));
-        }
-        Ok(ClientNetwork {
-            network_address,
-            prefix_length_bits,
-        })
+            .parse::<IpNet>()
+            .map_err(|error| InvalidClientNetwork {
+                text: text.to_string(),
+                reason: error.to_string(),
+            })?;
+        Ok(ClientNetwork { network })
     }
 }
 
 impl fmt::Display for ClientNetwork {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "{}/{}",
-            self.network_address, self.prefix_length_bits
-        )
+        self.network.fmt(formatter)
     }
 }
 
 impl ClientNetwork {
+    /// Whether `client_address` lies inside this network.
     #[must_use]
     pub fn contains(&self, client_address: IpAddr) -> bool {
-        match (self.network_address, comparable_address(client_address)) {
-            (IpAddr::V4(network), IpAddr::V4(client)) => {
-                let mask = network_mask_v4(self.prefix_length_bits);
-                u32::from(network) & mask == u32::from(client) & mask
-            }
-            (IpAddr::V6(network), IpAddr::V6(client)) => {
-                let mask = network_mask_v6(self.prefix_length_bits);
-                u128::from(network) & mask == u128::from(client) & mask
-            }
-            _ => false,
-        }
-    }
-}
-
-fn address_bits(address: IpAddr) -> u8 {
-    match address {
-        IpAddr::V4(_) => IPV4_ADDRESS_BITS,
-        IpAddr::V6(_) => IPV6_ADDRESS_BITS,
+        self.network.contains(&comparable_address(client_address))
     }
 }
 
@@ -98,19 +70,13 @@ fn comparable_address(address: IpAddr) -> IpAddr {
     }
 }
 
-fn network_mask_v4(prefix_length_bits: u8) -> u32 {
-    let host_bits = u32::from(IPV4_ADDRESS_BITS.saturating_sub(prefix_length_bits));
-    u32::MAX.checked_shl(host_bits).unwrap_or(0)
-}
-
-fn network_mask_v6(prefix_length_bits: u8) -> u128 {
-    let host_bits = u32::from(IPV6_ADDRESS_BITS.saturating_sub(prefix_length_bits));
-    u128::MAX.checked_shl(host_bits).unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use std::net::IpAddr;
+
+    use std::net::Ipv4Addr;
+
+    use proptest::prelude::*;
 
     use super::ClientNetwork;
 
@@ -176,5 +142,44 @@ mod tests {
     #[test]
     fn a_network_displays_as_it_was_written() {
         assert_eq!(network("160.79.104.0/21").to_string(), "160.79.104.0/21");
+    }
+
+    proptest! {
+        #[test]
+        fn a_network_parses_back_from_its_display(octets in any::<[u8; 4]>(), prefix in 0u8..=32) {
+            let parsed: ClientNetwork = format!("{}/{prefix}", Ipv4Addr::from(octets)).parse().unwrap();
+
+            prop_assert_eq!(parsed.to_string().parse::<ClientNetwork>().unwrap(), parsed);
+        }
+
+        #[test]
+        fn a_network_contains_its_own_address(octets in any::<[u8; 4]>(), prefix in 0u8..=32) {
+            let address = Ipv4Addr::from(octets);
+            let parsed: ClientNetwork = format!("{address}/{prefix}").parse().unwrap();
+
+            prop_assert!(parsed.contains(IpAddr::V4(address)));
+        }
+
+        #[test]
+        fn an_ipv4_client_matches_the_same_with_or_without_ipv6_mapping(
+            network_octets in any::<[u8; 4]>(),
+            prefix in 0u8..=32,
+            client_octets in any::<[u8; 4]>(),
+        ) {
+            let parsed: ClientNetwork = format!("{}/{prefix}", Ipv4Addr::from(network_octets)).parse().unwrap();
+            let client = Ipv4Addr::from(client_octets);
+
+            prop_assert_eq!(
+                parsed.contains(IpAddr::V4(client)),
+                parsed.contains(IpAddr::V6(client.to_ipv6_mapped()))
+            );
+        }
+
+        #[test]
+        fn a_prefix_longer_than_the_address_is_refused(octets in any::<[u8; 4]>(), prefix in 33u16..=999) {
+            let text = format!("{}/{prefix}", Ipv4Addr::from(octets));
+
+            prop_assert!(text.parse::<ClientNetwork>().is_err());
+        }
     }
 }
