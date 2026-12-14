@@ -174,7 +174,9 @@ The `host-proxy` binary reads these environment variables:
   request took by routed hostname, and
   `host_proxy_rate_limited_requests_total` counts 429s from the rate limit,
   `host_proxy_scanner_bans_total` counts clients banned for probing, and
-  `host_proxy_banned_requests_total` counts requests refused from them. The
+  `host_proxy_banned_requests_total` counts requests refused from them,
+  `host_proxy_certificates_not_issued` counts certificates skipped at startup
+  because their files did not exist yet. The
   histogram leaves out upgraded connections, whose time is how long the
   connection stayed open rather than how fast it was answered.
   Every request is also logged as a structured `proxy.request.completed`
@@ -272,6 +274,14 @@ Before it touches the running process, a reload starts the new one with
 real start would and exits without listening. If that fails, the reload fails
 and the old process keeps serving, so a bad certificate or an empty digest file
 never takes the proxy down.
+
+A certificate whose certificate and key files are both missing is one ACME has
+not issued yet, as for a hostname added in the same deploy, since ACME only
+writes it after the deploy reloads the proxy. It is skipped with a
+`proxy.certificate.not_issued` warning rather than failing the reload, its
+hostnames get the first issued certificate meanwhile, and ACME's reload after
+issuing picks it up. A certificate missing only one of its files still fails,
+as does a proxy none of whose certificates exist.
 
 Sending `SIGHUP` directly to the process re-reads only the bearer token digest
 files in place, without replacing the process.

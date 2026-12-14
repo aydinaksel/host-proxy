@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::fs;
 use std::net::IpAddr;
+use std::path::Path;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -484,7 +485,75 @@ pub struct Certificate {
     private_key_path: String,
 }
 
+struct LoadedCertificates<'certificate> {
+    default_certificate: &'certificate Certificate,
+    contexts_by_hostname: HashMap<String, Arc<SslContext>>,
+}
+
+/// Load every certificate whose files exist, skipping those not issued yet.
+///
+/// A certificate whose certificate and key files are both absent is one ACME
+/// has not issued yet, such as for a hostname added in the same deploy. It is
+/// skipped with a warning so the proxy still starts, its hostnames get the
+/// default certificate meanwhile, and ACME's reload after issuing picks it up.
+/// A certificate with only one of its files, or files that do not parse, still
+/// fails, and so does a proxy none of whose certificate files exist.
+fn load_certificates(
+    certificates: &[Certificate],
+) -> Result<LoadedCertificates<'_>, HostProxyError> {
+    if certificates.is_empty() {
+        return Err(HostProxyError::new("no certificates configured"));
+    }
+    let mut default_certificate = None;
+    let mut contexts_by_hostname = HashMap::new();
+    let mut certificates_not_issued: i64 = 0;
+    for certificate in certificates {
+        if certificate.is_not_issued_yet() {
+            certificates_not_issued = certificates_not_issued.saturating_add(1);
+            event!(
+                name: "proxy.certificate.not_issued",
+                Level::WARN,
+                certificate.path = certificate.certificate_path.as_str(),
+                "skipping {{certificate.path}}, which does not exist yet; its hostnames get the default certificate until a reload finds it",
+            );
+            continue;
+        }
+        let loaded = certificate.load()?;
+        default_certificate.get_or_insert(certificate);
+        let shared_context = Arc::new(loaded.ssl_context);
+        for hostname in &loaded.hostnames {
+            event!(
+                name: "proxy.certificate.loaded",
+                Level::INFO,
+                certificate.hostname = hostname,
+                "loaded certificate for {{certificate.hostname}}",
+            );
+            contexts_by_hostname.insert(hostname.clone(), Arc::clone(&shared_context));
+        }
+    }
+    let default_certificate = default_certificate
+        .ok_or_else(|| HostProxyError::new("none of the configured certificate files exist"))?;
+    prometheus::register_int_gauge!(
+        "host_proxy_certificates_not_issued",
+        "Configured certificates skipped at startup because their files did not exist"
+    )
+    .map_err(|error| {
+        HostProxyError::new(format!(
+            "failed to register the certificates not issued gauge: {error}"
+        ))
+    })?
+    .set(certificates_not_issued);
+    Ok(LoadedCertificates {
+        default_certificate,
+        contexts_by_hostname,
+    })
+}
+
 impl Certificate {
+    fn is_not_issued_yet(&self) -> bool {
+        !Path::new(&self.certificate_path).exists() && !Path::new(&self.private_key_path).exists()
+    }
+
     #[must_use]
     pub fn new(certificate_path: String, private_key_path: String) -> Self {
         Certificate {
@@ -1053,25 +1122,10 @@ impl HostProxy {
             loaded_routes_by_hostname.insert(hostname, loaded_route);
         }
 
-        let first_certificate = self
-            .certificates
-            .first()
-            .ok_or_else(|| HostProxyError::new("no certificates configured"))?;
-
-        let mut contexts_by_hostname = HashMap::new();
-        for certificate in &self.certificates {
-            let loaded = certificate.load()?;
-            let shared_context = Arc::new(loaded.ssl_context);
-            for hostname in &loaded.hostnames {
-                event!(
-                    name: "proxy.certificate.loaded",
-                    Level::INFO,
-                    certificate.hostname = hostname,
-                    "loaded certificate for {{certificate.hostname}}",
-                );
-                contexts_by_hostname.insert(hostname.clone(), Arc::clone(&shared_context));
-            }
-        }
+        let LoadedCertificates {
+            default_certificate,
+            contexts_by_hostname,
+        } = load_certificates(&self.certificates)?;
 
         let resolver = Arc::new(CertificateResolver {
             contexts_by_hostname,
@@ -1098,7 +1152,7 @@ impl HostProxy {
             router_service.add_tls_with_settings(
                 address,
                 socket_options_for(address),
-                build_tls_settings(first_certificate, &resolver)?,
+                build_tls_settings(default_certificate, &resolver)?,
             );
         }
 
@@ -1565,16 +1619,18 @@ impl ProxyHttp for HostRouter {
             }
         }
 
+        let requested = requested_hostname(session);
+        context.requested_hostname.clone_from(&requested);
+
         if self.refuses_scanner(session, context).await? {
             return Ok(true);
         }
 
-        let Some(hostname) = requested_hostname(session) else {
+        let Some(hostname) = requested else {
             context.outcome = Some(Outcome::HostMissing);
             session.respond_error(400).await?;
             return Ok(true);
         };
-        context.requested_hostname = Some(hostname.clone());
 
         let Some(route) = self.routes_by_hostname.get(&hostname) else {
             context.outcome = Some(Outcome::Unrouted);
