@@ -34,11 +34,14 @@ use tracing::{event, Level};
 
 pub use crate::blocked_paths::{BlockedPath, InvalidBlockedPath};
 pub use crate::client_networks::{ClientNetwork, InvalidClientNetwork};
+pub use crate::scanner_bans::{InvalidScannerTrap, ScannerBan, ScannerTrap};
+use crate::scanner_bans::{ProbeVerdict, ScannerBans};
 pub use crate::tailnet::DEFAULT_TAILSCALED_SOCKET_PATH;
 use crate::tailnet::{TailnetIdentity, TailnetWhois};
 
 mod blocked_paths;
 mod client_networks;
+mod scanner_bans;
 mod tailnet;
 
 const NEGOTIATED_ALPN_PROTOCOLS: &[u8] = b"\x02h2\x08http/1.1";
@@ -372,6 +375,8 @@ enum Outcome {
     PathForbidden,
     PathBlocked,
     Unauthenticated,
+    ScannerProbe,
+    Banned,
 }
 
 impl Outcome {
@@ -386,6 +391,8 @@ impl Outcome {
             Outcome::ClientNetworkForbidden => "client_network_forbidden",
             Outcome::PathForbidden => "path_forbidden",
             Outcome::PathBlocked => "path_blocked",
+            Outcome::ScannerProbe => "scanner_probe",
+            Outcome::Banned => "banned",
             Outcome::Unauthenticated => "unauthenticated",
         }
     }
@@ -395,6 +402,8 @@ struct RequestMetrics {
     requests_total: IntCounterVec,
     request_duration_seconds: HistogramVec,
     rate_limited_total: IntCounter,
+    scanner_bans_total: IntCounter,
+    banned_requests_total: IntCounter,
 }
 
 impl RequestMetrics {
@@ -425,6 +434,24 @@ impl RequestMetrics {
             .map_err(|error| {
                 HostProxyError::new(format!(
                     "failed to register the rate limit counter: {error}"
+                ))
+            })?,
+            scanner_bans_total: prometheus::register_int_counter!(
+                "host_proxy_scanner_bans_total",
+                "Clients banned for probing scanner paths"
+            )
+            .map_err(|error| {
+                HostProxyError::new(format!(
+                    "failed to register the scanner ban counter: {error}"
+                ))
+            })?,
+            banned_requests_total: prometheus::register_int_counter!(
+                "host_proxy_banned_requests_total",
+                "Requests refused with 403 because their client is banned"
+            )
+            .map_err(|error| {
+                HostProxyError::new(format!(
+                    "failed to register the banned request counter: {error}"
                 ))
             })?,
         })
@@ -738,6 +765,7 @@ pub struct HostProxy {
     routes_by_hostname: HashMap<String, Route>,
     certificates: Vec<Certificate>,
     rate_limit_per_second: Option<u32>,
+    scanner_ban: Option<ScannerBan>,
     metrics_address: Option<String>,
     tailnet_identity_hostnames: HashSet<String>,
     upgrade_forwarding_hostnames: HashSet<String>,
@@ -759,6 +787,7 @@ impl HostProxy {
             routes_by_hostname: HashMap::new(),
             certificates: Vec::new(),
             rate_limit_per_second: None,
+            scanner_ban: None,
             metrics_address: None,
             tailnet_identity_hostnames: HashSet::new(),
             upgrade_forwarding_hostnames: HashSet::new(),
@@ -788,6 +817,19 @@ impl HostProxy {
     #[must_use]
     pub fn rate_limit_per_second(mut self, max_requests_per_second: u32) -> Self {
         self.rate_limit_per_second = Some(max_requests_per_second);
+        self
+    }
+
+    /// Ban clients that probe for scanner paths, refusing every request they
+    /// make during the ban with a 403 before routing.
+    ///
+    /// A request whose path has a segment matching one of the ban's traps is
+    /// answered 404 without reaching an upstream and counted against its
+    /// client. Private and tailnet clients are never counted or banned. See
+    /// [`ScannerBan`] for when a ban starts and how long it lasts.
+    #[must_use]
+    pub fn ban_scanners(mut self, scanner_ban: ScannerBan) -> Self {
+        self.scanner_ban = Some(scanner_ban);
         self
     }
 
@@ -986,6 +1028,7 @@ impl HostProxy {
         if self.routes_by_hostname.is_empty() {
             return Err(HostProxyError::new("no routes configured"));
         }
+        self.check_scanner_ban()?;
         self.apply_tailnet_identity();
         self.apply_client_networks()?;
         self.apply_allowed_paths()?;
@@ -1044,6 +1087,7 @@ impl HostProxy {
             HostRouter {
                 routes_by_hostname: loaded_routes_by_hostname,
                 rate_limit: self.rate_limit_per_second.map(RateLimit::new),
+                scanner_bans: self.scanner_ban.map(ScannerBans::new),
                 request_metrics: RequestMetrics::register()?,
                 tailnet_whois: TailnetWhois::new(self.tailscaled_socket_path),
             },
@@ -1147,6 +1191,19 @@ impl HostProxy {
                 )));
             };
             *allowed_paths = Some(paths);
+        }
+        Ok(())
+    }
+
+    fn check_scanner_ban(&self) -> Result<(), HostProxyError> {
+        let has_no_traps = self
+            .scanner_ban
+            .as_ref()
+            .is_some_and(|scanner_ban| !scanner_ban.has_traps());
+        if has_no_traps {
+            return Err(HostProxyError::new(
+                "scanner banning is set without any traps",
+            ));
         }
         Ok(())
     }
@@ -1283,6 +1340,7 @@ fn build_tls_settings(
 struct HostRouter {
     routes_by_hostname: HashMap<String, LoadedRoute>,
     rate_limit: Option<RateLimit>,
+    scanner_bans: Option<ScannerBans>,
     request_metrics: RequestMetrics,
     tailnet_whois: TailnetWhois,
 }
@@ -1445,6 +1503,47 @@ fn requested_hostname(session: &Session) -> Option<String> {
         })
 }
 
+impl HostRouter {
+    async fn refuses_scanner(
+        &self,
+        session: &mut Session,
+        context: &mut RequestContext,
+    ) -> Result<bool> {
+        let Some(scanner_bans) = &self.scanner_bans else {
+            return Ok(false);
+        };
+        let Some(client_address) = client_ip_address(session) else {
+            return Ok(false);
+        };
+        if is_private_client(client_address) {
+            return Ok(false);
+        }
+        if scanner_bans.is_banned(client_address) {
+            self.request_metrics.banned_requests_total.inc();
+            context.outcome = Some(Outcome::Banned);
+            session.respond_error(403).await?;
+            return Ok(true);
+        }
+        if !scanner_bans.is_probe(session.req_header().uri.path()) {
+            return Ok(false);
+        }
+        if scanner_bans.record_probe(client_address) == ProbeVerdict::Banned {
+            self.request_metrics.scanner_bans_total.inc();
+            event!(
+                name: "proxy.client.banned",
+                Level::WARN,
+                client.address = client_address.to_string(),
+                ban.duration_seconds = scanner_bans.ban_duration().as_secs(),
+                url.path = session.req_header().uri.path(),
+                "banned {{client.address}} for {{ban.duration_seconds}} seconds after probing {{url.path}}",
+            );
+        }
+        context.outcome = Some(Outcome::ScannerProbe);
+        session.respond_error(404).await?;
+        Ok(true)
+    }
+}
+
 #[async_trait]
 impl ProxyHttp for HostRouter {
     type CTX = RequestContext;
@@ -1464,6 +1563,10 @@ impl ProxyHttp for HostRouter {
                 write_too_many_requests(session).await?;
                 return Ok(true);
             }
+        }
+
+        if self.refuses_scanner(session, context).await? {
+            return Ok(true);
         }
 
         let Some(hostname) = requested_hostname(session) else {
@@ -1655,7 +1758,9 @@ impl ProxyHttp for HostRouter {
                 .observe(duration.as_secs_f64());
         }
 
-        if context.logs_only_failures && !is_failure(status_code) {
+        let logs_nothing = context.outcome == Some(Outcome::Banned)
+            || (context.logs_only_failures && !is_failure(status_code));
+        if logs_nothing {
             return;
         }
         let duration_milliseconds = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);

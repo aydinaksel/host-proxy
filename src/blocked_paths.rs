@@ -109,7 +109,7 @@ pub(crate) fn blocks(blocked_paths: &[BlockedPath], requested_path: &str) -> boo
     })
 }
 
-fn normalize(path: &str) -> Option<String> {
+pub(crate) fn normalize(path: &str) -> Option<String> {
     let decoded = percent_decode(path)?;
     if !decoded.starts_with(SEGMENT_SEPARATORS) {
         return None;

@@ -143,6 +143,19 @@ The `host-proxy` binary reads these environment variables:
   429 with `Retry-After: 1` before any routing or authentication work
   happens. Unset means no rate limiting; the NixOS module defaults to 100.
 
+- `HOST_PROXY_SCANNER_TRAPS` (optional): `+`-separated path segments only
+  scanners request, such as `wp-admin+.env+*.php`, which turns on scanner
+  banning. A plain entry matches a segment exactly and `*.php` matches any
+  segment ending in `.php`, ignoring case, on the percent-decoded path with
+  its dot segments resolved. A request matching a trap is answered 404 without
+  reaching an upstream. A client that makes `HOST_PROXY_SCANNER_BAN_AFTER_PROBES`
+  such requests within an hour (default 5) is refused with 403 on every route
+  for `HOST_PROXY_SCANNER_BAN_SECONDS` (default 86400), logged once as a
+  `proxy.client.banned` event. Its refused requests are counted but not
+  logged. Private and tailnet clients are never trapped or banned. Probes are
+  counted with `pingora-limits` and bans held in `pingora-memory-cache`, both
+  bounded in memory, and bans end when the proxy restarts.
+
 - `HOST_PROXY_HTTPS_ADDRESSES` and `HOST_PROXY_HTTP_ADDRESSES` (optional):
   comma-separated `host:port` addresses to listen on for HTTPS and for the
   HTTP redirect. Default to `0.0.0.0:443,[::]:443` and `0.0.0.0:80,[::]:80`.
@@ -157,7 +170,9 @@ The `host-proxy` binary reads these environment variables:
   routed hostname and response status,
   `host_proxy_http_request_duration_seconds` is a histogram of how long each
   request took by routed hostname, and
-  `host_proxy_rate_limited_requests_total` counts 429s from the rate limit. The
+  `host_proxy_rate_limited_requests_total` counts 429s from the rate limit,
+  `host_proxy_scanner_bans_total` counts clients banned for probing, and
+  `host_proxy_banned_requests_total` counts requests refused from them. The
   histogram leaves out upgraded connections, whose time is how long the
   connection stayed open rather than how fast it was answered.
   Every request is also logged as a structured `proxy.request.completed`

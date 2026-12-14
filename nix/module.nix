@@ -292,6 +292,56 @@ in
       '';
     };
 
+    scannerBan = {
+      enable = lib.mkEnableOption ''
+        banning clients that probe for paths of software the sites do not
+        run, such as WordPress and PHP. A request whose path has a segment
+        matching one of the traps is answered 404 without reaching an
+        upstream. A client that makes banAfterProbes such requests within an
+        hour is refused with 403 on every route for banDurationSeconds.
+        Private and tailnet clients are never banned, and bans end when the
+        proxy restarts
+      '';
+
+      traps = lib.mkOption {
+        type = lib.types.nonEmptyListOf (lib.types.strMatching "[*]?[^*/\\\\+![:space:]]+");
+        default = [
+          "wp-admin"
+          "wp-login.php"
+          "wp-content"
+          "wp-includes"
+          "xmlrpc.php"
+          "*.php"
+          ".env"
+          ".git"
+          ".aws"
+          "phpmyadmin"
+          "cgi-bin"
+          "actuator"
+          "boaform"
+        ];
+        description = ''
+          Path segments only scanners request. A plain entry matches a segment
+          exactly, and an entry starting with `*` matches any segment ending
+          in the rest, so `*.php` matches `index.php`. Matching ignores case
+          and is done on the percent-decoded path with its dot segments
+          resolved. Remove any entry a site behind this proxy really serves.
+        '';
+      };
+
+      banAfterProbes = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 5;
+        description = "Probes within an hour that ban a client.";
+      };
+
+      banDurationSeconds = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 86400;
+        description = "How long a ban lasts.";
+      };
+    };
+
     rateLimitPerSecond = lib.mkOption {
       type = lib.types.nullOr lib.types.ints.positive;
       default = 100;
@@ -439,6 +489,11 @@ in
       }
       // lib.optionalAttrs (hostProxyConfiguration.rateLimitPerSecond != null) {
         HOST_PROXY_RATE_LIMIT_PER_SECOND = toString hostProxyConfiguration.rateLimitPerSecond;
+      }
+      // lib.optionalAttrs hostProxyConfiguration.scannerBan.enable {
+        HOST_PROXY_SCANNER_TRAPS = lib.concatStringsSep "+" hostProxyConfiguration.scannerBan.traps;
+        HOST_PROXY_SCANNER_BAN_AFTER_PROBES = toString hostProxyConfiguration.scannerBan.banAfterProbes;
+        HOST_PROXY_SCANNER_BAN_SECONDS = toString hostProxyConfiguration.scannerBan.banDurationSeconds;
       }
       // lib.optionalAttrs (hostProxyConfiguration.metricsAddress != null) {
         HOST_PROXY_METRICS_ADDRESS = hostProxyConfiguration.metricsAddress;

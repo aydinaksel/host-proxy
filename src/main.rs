@@ -1,9 +1,12 @@
 use std::convert::Infallible;
 use std::env;
+use std::num::NonZeroU32;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use host_proxy::{
     Access, BlockedPath, Certificate, ClientNetwork, HeaderName, HostProxy, HostProxyError,
+    ScannerBan, ScannerTrap,
 };
 use tracing::{event, Level};
 
@@ -11,6 +14,11 @@ const ROUTES_ENVIRONMENT_VARIABLE: &str = "HOST_PROXY_ROUTES";
 const CERTIFICATES_ENVIRONMENT_VARIABLE: &str = "HOST_PROXY_CERTIFICATES";
 const RATE_LIMIT_ENVIRONMENT_VARIABLE: &str = "HOST_PROXY_RATE_LIMIT_PER_SECOND";
 const METRICS_ENVIRONMENT_VARIABLE: &str = "HOST_PROXY_METRICS_ADDRESS";
+const SCANNER_TRAPS_ENVIRONMENT_VARIABLE: &str = "HOST_PROXY_SCANNER_TRAPS";
+const SCANNER_BAN_AFTER_PROBES_ENVIRONMENT_VARIABLE: &str = "HOST_PROXY_SCANNER_BAN_AFTER_PROBES";
+const SCANNER_BAN_SECONDS_ENVIRONMENT_VARIABLE: &str = "HOST_PROXY_SCANNER_BAN_SECONDS";
+const DEFAULT_SCANNER_BAN_AFTER_PROBES: NonZeroU32 = NonZeroU32::new(5).unwrap();
+const DEFAULT_SCANNER_BAN_DURATION: Duration = Duration::from_hours(24);
 const TAILSCALED_SOCKET_ENVIRONMENT_VARIABLE: &str = "HOST_PROXY_TAILSCALED_SOCKET";
 const HTTPS_ADDRESSES_ENVIRONMENT_VARIABLE: &str = "HOST_PROXY_HTTPS_ADDRESSES";
 const HTTP_ADDRESSES_ENVIRONMENT_VARIABLE: &str = "HOST_PROXY_HTTP_ADDRESSES";
@@ -88,6 +96,44 @@ fn parse_blocked_paths(paths: &str) -> Result<Vec<BlockedPath>, HostProxyError> 
         return Err(HostProxyError::new("the blocked-paths tag lists no paths"));
     }
     Ok(parsed)
+}
+
+fn scanner_ban_from_environment() -> Result<Option<ScannerBan>, HostProxyError> {
+    let Some(traps_text) = optional_environment_variable(SCANNER_TRAPS_ENVIRONMENT_VARIABLE) else {
+        return Ok(None);
+    };
+    let traps: Vec<ScannerTrap> = traps_text
+        .split(LIST_SEPARATOR)
+        .map(str::trim)
+        .filter(|trap| !trap.is_empty())
+        .map(|trap| {
+            trap.parse()
+                .map_err(|error: host_proxy::InvalidScannerTrap| {
+                    HostProxyError::new(error.to_string())
+                })
+        })
+        .collect::<Result<_, _>>()?;
+    let ban_after_probes =
+        match optional_environment_variable(SCANNER_BAN_AFTER_PROBES_ENVIRONMENT_VARIABLE) {
+            Some(text) => text.parse().map_err(|error| {
+                HostProxyError::new(format!(
+                    "invalid value {text:?} in {SCANNER_BAN_AFTER_PROBES_ENVIRONMENT_VARIABLE}, \
+                 expected a positive integer: {error}"
+                ))
+            })?,
+            None => DEFAULT_SCANNER_BAN_AFTER_PROBES,
+        };
+    let ban_duration = match optional_environment_variable(SCANNER_BAN_SECONDS_ENVIRONMENT_VARIABLE)
+    {
+        Some(text) => Duration::from_secs(text.parse().map_err(|error| {
+            HostProxyError::new(format!(
+                "invalid value {text:?} in {SCANNER_BAN_SECONDS_ENVIRONMENT_VARIABLE}, \
+                 expected a number of seconds: {error}"
+            ))
+        })?),
+        None => DEFAULT_SCANNER_BAN_DURATION,
+    };
+    Ok(Some(ScannerBan::new(traps, ban_after_probes, ban_duration)))
 }
 
 fn parse_identity_header(header: &str) -> Result<HeaderName, HostProxyError> {
@@ -265,6 +311,10 @@ fn configure_and_run() -> Result<Infallible, HostProxyError> {
             ))
         })?;
         proxy = proxy.rate_limit_per_second(max_requests_per_second);
+    }
+
+    if let Some(scanner_ban) = scanner_ban_from_environment()? {
+        proxy = proxy.ban_scanners(scanner_ban);
     }
 
     if let Some(metrics_address) = optional_environment_variable(METRICS_ENVIRONMENT_VARIABLE) {
