@@ -148,15 +148,16 @@ The `host-proxy` binary reads these environment variables:
   turns on scanner banning. A `*` at either end stands for any text within the
   segment, so `wp-admin` matches exactly, `*.php` matches endings, `wp-*`
   beginnings and `*xmlrpc*` anything containing it, ignoring case, on the
-  percent-decoded path with its dot segments resolved. A path that still
-  climbs to a parent with `..` after decoding is a probe whatever the traps.
-  A probe is answered 404 without reaching an upstream. A client that makes `HOST_PROXY_SCANNER_BAN_AFTER_PROBES`
-  such requests within an hour (default 5) is refused with 403 on every route
-  for `HOST_PROXY_SCANNER_BAN_SECONDS` (default 86400), logged once as a
-  `proxy.client.banned` event. Its refused requests are counted but not
-  logged. Private and tailnet clients are never trapped or banned. Probes are
-  counted with `pingora-limits` and bans held in `pingora-memory-cache`, both
-  bounded in memory, and bans end when the proxy restarts.
+  percent-decoded path with its dot segments resolved. A path that still climbs
+  to a parent with `..` after decoding is a probe whatever the traps. A probe is
+  answered 404 without reaching an upstream. A client that makes
+  `HOST_PROXY_SCANNER_BAN_AFTER_PROBES` such requests within an hour (default 5)
+  is refused with 403 on every route for `HOST_PROXY_SCANNER_BAN_SECONDS`
+  (default 86400), logged once as a `proxy.client.banned` event. Its refused
+  requests are counted but not logged. Private and tailnet clients are never
+  trapped or banned. Probes are counted with `pingora-limits` and bans held in
+  `pingora-memory-cache`, both bounded in memory, and bans end when the proxy
+  restarts.
 
 - `HOST_PROXY_HTTPS_ADDRESSES` and `HOST_PROXY_HTTP_ADDRESSES` (optional):
   comma-separated `host:port` addresses to listen on for HTTPS and for the
