@@ -169,7 +169,10 @@ mod tests {
             strict_transport_security(https_port, &mut proxy, DEFAULT_HOSTNAME, UPSTREAM_OWN_PATH),
             [UPSTREAM_OWN_VALUE]
         );
-        assert!(strict_transport_security(https_port, &mut proxy, QUIET_HOSTNAME, "/").is_empty());
+        assert_eq!(
+            strict_transport_security(https_port, &mut proxy, QUIET_HOSTNAME, "/"),
+            Vec::<String>::new()
+        );
         assert_eq!(
             strict_transport_security(https_port, &mut proxy, CUSTOM_HOSTNAME, "/"),
             [CUSTOM_VALUE]

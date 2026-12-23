@@ -30,7 +30,7 @@
           inherit system overlays;
         };
 
-        rustToolchain = pkgs.rust-bin.stable."1.95.0".default;
+        rustToolchain = pkgs.rust-bin.stable."1.100.1".default;
         craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
         cargoPackage = craneLib.crateNameFromCargoToml { cargoToml = ./Cargo.toml; };
 

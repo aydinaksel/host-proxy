@@ -176,9 +176,9 @@ fn parse_hexadecimal_digest(line: &str) -> Option<TokenDigest> {
         return None;
     }
 
-    let bytes: Option<Vec<u8>> = line
-        .as_bytes()
-        .chunks_exact(2)
+    let (digit_pairs, _remainder) = line.as_bytes().as_chunks::<2>();
+    let bytes: Option<Vec<u8>> = digit_pairs
+        .iter()
         .map(|pair| {
             std::str::from_utf8(pair)
                 .ok()
@@ -1823,7 +1823,7 @@ impl ProxyHttp for HostRouter {
         let outcome = context
             .outcome
             .map_or(UNKNOWN_OUTCOME_LABEL, Outcome::as_str);
-        let error_message = error.map(ToString::to_string).unwrap_or_default();
+        let error_message = error.map_or_default(ToString::to_string);
         event!(
             name: "proxy.request.completed",
             Level::INFO,
@@ -1834,8 +1834,7 @@ impl ProxyHttp for HostRouter {
             http.response.body.size = session.body_bytes_sent(),
             duration_milliseconds,
             client.address = client_ip_address(session)
-                .map(|address| address.to_string())
-                .unwrap_or_default(),
+                .map_or_default(|address| address.to_string()),
             proxy.outcome = outcome,
             error.message = error_message,
             "{{http.request.method}} {{server.address}}{{url.path}} answered {{http.response.status_code}} in {{duration_milliseconds}} ms ({{proxy.outcome}})",
