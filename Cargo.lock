@@ -543,7 +543,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1031,7 +1031,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1837,8 +1837,8 @@ dependencies = [
 
 [[package]]
 name = "service-telemetry"
-version = "0.2.0"
-source = "git+https://github.com/aydinaksel/service-telemetry?tag=v0.2.0#b96a45eb65c17ddc0fc6d6a93c2bc4b38abe11ba"
+version = "0.2.1"
+source = "git+https://github.com/aydinaksel/service-telemetry?tag=v0.2.1#712b7555fe4af0249d57c05db5181c37dc761201"
 dependencies = [
  "serde_json",
  "thiserror 2.0.24",
@@ -1981,7 +1981,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

@@ -80,7 +80,7 @@ pingora = { version = "0.9", features = ["openssl", "proxy"] }
 pingora-limits = "0.9"
 pingora-prometheus = "0.9"
 tracing = "0.1"
-service-telemetry = { git = "https://github.com/aydinaksel/service-telemetry", tag = "v0.2.0" }
+service-telemetry = { git = "https://github.com/aydinaksel/service-telemetry", tag = "v0.2.1" }
 async-trait = "0.1"
 http = "1"
 openssl = "0.10.81"
