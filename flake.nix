@@ -9,12 +9,17 @@
     };
     crane.url = "github:ipetkov/crane";
     flake-utils.url = "github:numtide/flake-utils";
+    git-hooks = {
+      url = "github:cachix/git-hooks.nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
     {
       self,
       nixpkgs,
+      git-hooks,
       rust-overlay,
       crane,
       flake-utils,
@@ -31,6 +36,23 @@
         };
 
         rustToolchain = pkgs.rust-bin.stable."1.100.1".default;
+
+        formatting = git-hooks.lib.${system}.run {
+          src = ./.;
+          hooks.rustfmt = {
+            enable = true;
+            packageOverrides = {
+              cargo = rustToolchain;
+              rustfmt = rustToolchain;
+            };
+          };
+        };
+
+        useBlameIgnoreFile = ''
+          if [ -f .git-blame-ignore-revs ]; then
+            git config --local blame.ignoreRevsFile .git-blame-ignore-revs
+          fi
+        '';
         craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
         cargoPackage = craneLib.crateNameFromCargoToml { cargoToml = ./Cargo.toml; };
 
@@ -76,6 +98,7 @@
       in
       {
         packages.default = hostProxyBuild;
+        checks.formatting = formatting;
 
         devShells.default = pkgs.mkShell {
           nativeBuildInputs = [
@@ -94,6 +117,7 @@
           RUSTC_WRAPPER = "${pkgs.sccache}/bin/sccache";
           SCCACHE_SERVER_PORT = toString (4200 + pkgs.lib.toInt (pkgs.lib.versions.minor pkgs.sccache.version));
           SCCACHE_CACHE_SIZE = "50G";
+          shellHook = formatting.shellHook + useBlameIgnoreFile;
         };
       }
     );
